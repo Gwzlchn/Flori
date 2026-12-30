@@ -30,7 +30,7 @@
 - 处理外部内容的 Python 一律 `python3 -I`。
 - 真实工具链与真实 AI 不进 CI,由本地 `just smoke` 覆盖;mock 只替代外部站点、AI CLI 和媒体工具。
 - 并行只用于起步冲刺:热点文件(Cargo.toml/lock、migrations/、src/api.rs、docs/、justfile、CI、compose)同一时间只有一个 owner。worktree 放仓库同级的 `../flori-working/wt/<slug>`,合入后立即删除。
-- 工作日志写主检出的 `.local/processing/<日期>/`,时间戳先跑 `date`。
+- 工作日志按 `.local/processing/模板-工作项.txt` 与 `.local/processing/迭代记录规范.txt` 写主检出的 `.local/processing/<日期>/NN-<类型>-<简述>.txt`:开工先建档,过程中滚动记录工作内容与步骤时间线,每个时间戳先跑 `date`。
 
 ## 需要用户单独授权
 
