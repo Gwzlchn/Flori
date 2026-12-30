@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 
-import { api, bytes, duration, failure, shortTime, stepLabel, tokens, type Schemas } from "../client";
+import {
+  api, bytes, cacheHitPercent, duration, failure, shortTime, stepLabel, tokens, uncachedInput, usd, type Schemas,
+} from "../client";
 
 // The three levels follow the vault layout of contract 2. The not-doing list carries only the
 // item names of docs/scope.md; the reasons and the conditions to reconsider live there alone.
@@ -20,7 +22,7 @@ const excluded = [
   "MCP",
   "AI 评审打分",
   "可编辑的设置页",
-  "多 worker、定时订阅、声明式流水线",
+  "多 worker、声明式流水线",
   "导出命令、静态站生成",
   "vault 备份与快照",
 ];
@@ -33,6 +35,44 @@ type Row = { label: string; text: string; pill?: string };
 function configured(label: string, value: boolean): Row {
   return { label, text: value ? "已配置" : "未配置", pill: value ? "state-succeeded" : "" };
 }
+
+function exactCost(usage: Schemas["AiUsage"]): boolean {
+  return usage.cost_usd != null && Math.abs(usage.cost_usd - (usage.estimated_cost_usd ?? 0)) < 1e-6;
+}
+
+function formatOutput(usage: Schemas["AiUsage"]): string {
+  return usage.thinking_tokens > 0
+    ? `${tokens(usage.output_tokens)} (含 ${tokens(usage.thinking_tokens)})`
+    : tokens(usage.output_tokens);
+}
+
+const kpis = computed(() => {
+  const system = info.value;
+  if (!system) return [];
+  const { today, last_7d: last7d, total } = system.ai_usage;
+  return [
+    {
+      label: "今日等效费用",
+      value: usd(today.usage.estimated_cost_usd ?? 0, exactCost(today.usage)),
+      sub: `${today.calls} 次调用 · ${tokens(today.usage.total_tokens)} tok`,
+    },
+    {
+      label: "近 7 天等效费用",
+      value: usd(last7d.usage.estimated_cost_usd ?? 0, exactCost(last7d.usage)),
+      sub: `${last7d.calls} 次调用 · ${tokens(last7d.usage.total_tokens)} tok`,
+    },
+    {
+      label: "累计等效费用",
+      value: usd(total.usage.estimated_cost_usd ?? 0, exactCost(total.usage)),
+      sub: `${total.calls} 次调用 · ${tokens(total.usage.total_tokens)} tok`,
+    },
+    {
+      label: "单篇平均费用",
+      value: system.notes > 0 ? usd((total.usage.estimated_cost_usd ?? 0) / system.notes, false) : "-",
+      sub: `共 ${system.notes} 篇已发布笔记`,
+    },
+  ];
+});
 
 const cards = computed((): { heading: string; rows: Row[] }[] => {
   const system = info.value;
@@ -140,21 +180,29 @@ onMounted(async () => {
         </div>
       </div>
     </section>
+
     <section v-if="info" class="card stack">
       <h2>AI 用量统计</h2>
+      <div class="stat-grid">
+        <div v-for="item in kpis" :key="item.label" class="stat-card">
+          <span class="stat-label">{{ item.label }}</span>
+          <strong class="stat-value">{{ item.value }}</strong>
+          <small class="stat-sub">{{ item.sub }}</small>
+        </div>
+      </div>
       <div class="scroll">
         <table class="grid">
           <thead>
             <tr>
               <th>范围</th>
-              <th>调用次数</th>
+              <th>调用</th>
               <th>成功 / 失败</th>
               <th>总耗时</th>
-              <th>输入 Token</th>
-              <th>缓存读取</th>
-              <th>输出 Token</th>
-              <th>思考 Token</th>
+              <th>新输入</th>
+              <th>缓存命中 (命中率%)</th>
+              <th>输出 (含思考)</th>
               <th>总 Token</th>
+              <th>等效费用</th>
             </tr>
           </thead>
           <tbody>
@@ -163,11 +211,11 @@ onMounted(async () => {
               <td>{{ bucket.calls }}</td>
               <td>{{ bucket.ok_calls }} / {{ bucket.failed_calls }}</td>
               <td>{{ duration(Math.round(bucket.duration_ms / 1000)) }}</td>
-              <td>{{ tokens(bucket.usage.input_tokens) }}</td>
-              <td>{{ tokens(bucket.usage.cache_read_tokens) }}</td>
-              <td>{{ tokens(bucket.usage.output_tokens) }}</td>
-              <td>{{ tokens(bucket.usage.thinking_tokens) }}</td>
+              <td>{{ tokens(uncachedInput(bucket.usage)) }}</td>
+              <td>{{ tokens(bucket.usage.cache_read_tokens) }} ({{ cacheHitPercent(bucket.usage) }}%)</td>
+              <td>{{ formatOutput(bucket.usage) }}</td>
               <td><b>{{ tokens(bucket.usage.total_tokens) }}</b></td>
+              <td><b>{{ usd(bucket.usage.estimated_cost_usd ?? 0, exactCost(bucket.usage)) }}</b></td>
             </tr>
           </tbody>
         </table>
@@ -183,11 +231,11 @@ onMounted(async () => {
               <th>调用</th>
               <th>成功 / 失败</th>
               <th>耗时</th>
-              <th>输入</th>
+              <th>新输入</th>
               <th>缓存读</th>
-              <th>输出</th>
-              <th>思考</th>
+              <th>输出 (思考)</th>
               <th>总 Token</th>
+              <th>等效费用</th>
             </tr>
           </thead>
           <tbody>
@@ -197,15 +245,16 @@ onMounted(async () => {
               <td>{{ row.calls }}</td>
               <td>{{ row.ok_calls }} / {{ row.failed_calls }}</td>
               <td>{{ duration(Math.round(row.duration_ms / 1000)) }}</td>
-              <td>{{ tokens(row.usage.input_tokens) }}</td>
+              <td>{{ tokens(uncachedInput(row.usage)) }}</td>
               <td>{{ tokens(row.usage.cache_read_tokens) }}</td>
-              <td>{{ tokens(row.usage.output_tokens) }}</td>
-              <td>{{ tokens(row.usage.thinking_tokens) }}</td>
+              <td>{{ formatOutput(row.usage) }}</td>
               <td><b>{{ tokens(row.usage.total_tokens) }}</b></td>
+              <td><b>{{ usd(row.usage.estimated_cost_usd ?? 0, exactCost(row.usage)) }}</b></td>
             </tr>
           </tbody>
         </table>
       </div>
+      <p class="meta">Claude CLI 上报为 API 实付费用;agy / codex 订阅额度按 config/ai.json 中官方 API 单价折算等效费用(≈),仅供横向比较与预算参考。</p>
     </section>
 
     <section v-if="info" class="card stack">
@@ -221,6 +270,7 @@ onMounted(async () => {
               <th>引擎 / 模型</th>
               <th>耗时</th>
               <th>输入 / 输出 / 总 Token</th>
+              <th>费用</th>
               <th>状态</th>
             </tr>
           </thead>
@@ -235,6 +285,7 @@ onMounted(async () => {
                 <template v-if="call.usage">{{ tokens(call.usage.input_tokens) }} / {{ tokens(call.usage.output_tokens) }} / <b>{{ tokens(call.usage.total_tokens) }}</b></template>
                 <template v-else>-</template>
               </td>
+              <td>{{ call.usage ? usd(call.usage.estimated_cost_usd ?? 0, call.usage.cost_usd != null) : "-" }}</td>
               <td>
                 <span class="pill" :class="call.outcome === 'ok' ? 'state-succeeded' : call.outcome === 'failed' ? 'state-failed' : ''">
                   {{ call.outcome === "ok" ? "成功" : call.outcome === "failed" ? "失败" : call.outcome ?? "未知" }}

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 
-import { aiToolList, aiToolText, api, failure, feedKindText, jobStatusText, type Schemas } from "../client";
+import { aiToolList, aiToolText, api, failure, feedKindText, jobStatusText, shortTime, type Schemas } from "../client";
 
 const props = defineProps<{
   id: number;
@@ -14,9 +14,12 @@ const props = defineProps<{
 const emit = defineEmits<{ changed: [] }>();
 
 const batch = 20;
+const quickPick = 5;
 const collection = computed(() => props.collections.find((item) => item.id === props.id));
 const domain = computed(() => props.domains.find((item) => item.id === collection.value?.domain_id));
 const feedUrl = ref(collection.value?.feed?.url ?? "");
+const feedAuto = ref(collection.value?.feed?.auto ?? false);
+const feedTranslate = ref<Schemas["TranslateMode"]>(collection.value?.feed?.translate ?? "auto");
 const list = ref<Schemas["FeedList"]>();
 const picked = ref(new Set<string>());
 const translate = ref<Schemas["TranslateMode"]>("auto");
@@ -24,17 +27,38 @@ const aiTool = ref<Schemas["AiTool"] | "">("");
 const translateTool = ref<Schemas["AiTool"] | "">("");
 const transcribeTool = ref<Schemas["AiTool"] | "">("");
 const busy = ref(false);
+const syncBusy = ref(false);
 const cooling = ref(false);
 // Shown next to the control that caused it; the item list is long on phones.
 const status = ref<{ at: "bind" | "refresh" | "submit"; text: string; ok: boolean }>();
 let cooldown: number | undefined;
+let autoLoadedId: number | undefined;
 
 const open = computed(() => list.value?.items.filter((item) => !item.job) ?? []);
 const defaultLabel = computed(() => (props.defaultTool ? `笔记: 默认(${aiToolText[props.defaultTool]})` : "笔记: 默认"));
 const defaultTranslateLabel = computed(() => (props.defaultTranslateTool ? `翻译: 默认(${aiToolText[props.defaultTranslateTool]})` : "翻译: 默认"));
 const defaultTranscribeLabel = computed(() => (props.defaultTranscribeTool ? `转写: 默认(${aiToolText[props.defaultTranscribeTool]})` : "转写: 默认"));
 
-watch(() => collection.value?.feed?.url, (url) => { feedUrl.value = url ?? ""; });
+watch(() => collection.value?.feed, (feed) => {
+  feedUrl.value = feed?.url ?? "";
+  feedAuto.value = feed?.auto ?? false;
+  feedTranslate.value = feed?.translate ?? "auto";
+});
+
+watch(
+  () => (collection.value?.feed ? props.id : undefined),
+  (id) => {
+    if (id === undefined) {
+      autoLoadedId = undefined;
+      return;
+    }
+    if (autoLoadedId === id) return;
+    autoLoadedId = id;
+    void refresh(true);
+  },
+  { immediate: true },
+);
+
 onBeforeUnmount(() => window.clearTimeout(cooldown));
 
 function key(item: Schemas["FeedPick"]): string {
@@ -46,15 +70,24 @@ function duration(seconds: number): string {
   return seconds >= 3600 ? `${Math.floor(seconds / 3600)}:${time}` : time;
 }
 
-function start(): void {
+function startCooldown(): void {
+  window.clearTimeout(cooldown);
+  cooling.value = true;
+  cooldown = window.setTimeout(() => { cooling.value = false; }, 10_000);
+}
+
+function start(clearStatus = true): void {
   busy.value = true;
-  status.value = undefined;
+  if (clearStatus) status.value = undefined;
 }
 
 async function bind(url: string | null): Promise<void> {
   start();
+  const body: Schemas["SetFeed"] = url
+    ? { url, auto: feedAuto.value, translate: feedTranslate.value }
+    : { url: null };
   const { data, error, response } = await api.PUT("/api/collections/{id}/feed", {
-    params: { path: { id: props.id } }, body: { url },
+    params: { path: { id: props.id } }, body,
   }).finally(() => { busy.value = false; });
   if (!data) {
     status.value = { at: "bind", text: failure(error, response), ok: false };
@@ -66,20 +99,73 @@ async function bind(url: string | null): Promise<void> {
   emit("changed");
 }
 
-async function refresh(): Promise<void> {
-  // The upstream sites rate-limit; one refresh per 10s is plenty.
-  cooling.value = true;
-  cooldown = window.setTimeout(() => { cooling.value = false; }, 10_000);
+async function saveSettings(): Promise<void> {
+  const currentFeed = collection.value?.feed;
+  if (!currentFeed) return;
   start();
+  const { data, error, response } = await api.PUT("/api/collections/{id}/feed", {
+    params: { path: { id: props.id } },
+    body: { url: currentFeed.url, auto: feedAuto.value, translate: feedTranslate.value },
+  }).finally(() => { busy.value = false; });
+  if (!data) {
+    feedAuto.value = currentFeed.auto;
+    feedTranslate.value = currentFeed.translate;
+    status.value = { at: "bind", text: failure(error, response), ok: false };
+    return;
+  }
+  status.value = { at: "bind", text: "追更设置已保存。", ok: true };
+  emit("changed");
+}
+
+async function sync(): Promise<void> {
+  startCooldown();
+  syncBusy.value = true;
+  start();
+  const { data, error, response } = await api.POST("/api/collections/{id}/feed/sync", {
+    params: { path: { id: props.id } },
+  }).finally(() => {
+    syncBusy.value = false;
+    busy.value = false;
+  });
+  if (!data) {
+    status.value = { at: "bind", text: failure(error, response), ok: false };
+    emit("changed");
+    return;
+  }
+  const jobs = new Map(data.created.map((item) => [key(item), item.job]));
+  for (const item of list.value?.items ?? []) {
+    const job = jobs.get(key(item));
+    if (job) {
+      item.job = job;
+      picked.value.delete(key(item));
+    }
+  }
+  const text = data.baseline_seeded
+    ? "已将现有视频记录为基线,之后新发布的视频才会自动入队。"
+    : data.created.length > 0
+      ? `已发现并入队 ${data.created.length} 条新视频。`
+      : "没有发现新视频。";
+  status.value = { at: "bind", text, ok: true };
+  emit("changed");
+}
+
+async function refresh(quiet = false): Promise<void> {
+  // The upstream sites rate-limit; one refresh per 10s is plenty.
+  if (!quiet) startCooldown();
+  start(!quiet);
   const { data, error, response } = await api.GET("/api/collections/{id}/feed", {
     params: { path: { id: props.id }, query: { limit: 30 } },
   }).finally(() => { busy.value = false; });
   if (!data) {
+    if (quiet && response.status === 409) return;
     status.value = { at: "refresh", text: failure(error, response), ok: false };
+    emit("changed");
     return;
   }
+  if (quiet) startCooldown();
   list.value = data;
   picked.value = new Set();
+  emit("changed");
 }
 
 function toggle(item: Schemas["FeedItem"]): void {
@@ -134,18 +220,36 @@ async function submit(): Promise<void> {
         <button class="btn primary" :disabled="busy || !feedUrl.trim()">保存</button>
         <button v-if="collection.feed" type="button" class="btn danger-outline" :disabled="busy" @click="bind(null)">解绑</button>
       </form>
+      <template v-if="collection.feed">
+        <div class="row">
+          <label class="row">
+            <input v-model="feedAuto" type="checkbox" :disabled="busy" @change="saveSettings">
+            <span>自动追更</span>
+          </label>
+          <select v-model="feedTranslate" aria-label="追更翻译设置" :disabled="busy" @change="saveSettings">
+            <option value="auto">自动翻译</option>
+            <option value="off">不翻译</option>
+          </select>
+          <button type="button" class="btn compact" :disabled="busy || cooling" @click="sync">
+            {{ syncBusy ? "检查中…" : "立即检查追更" }}
+          </button>
+        </div>
+        <p v-if="collection.feed.last_checked" class="meta">上次检查 {{ shortTime(collection.feed.last_checked) }}</p>
+        <p v-if="collection.feed.last_error" class="error">{{ collection.feed.last_error }}</p>
+      </template>
       <p v-if="status?.at === 'bind'" :class="status.ok ? 'ok' : 'error'">{{ status.text }}</p>
     </section>
 
     <section v-if="collection.feed" class="card stack">
       <header class="row">
         <h2 class="grow">{{ list?.title || "最近更新" }}</h2>
-        <button type="button" class="btn" :disabled="busy || cooling" @click="refresh">{{ busy && !list ? "获取中…" : "更新" }}</button>
+        <button type="button" class="btn" :disabled="busy || cooling" @click="refresh()">{{ busy && !list ? "获取中…" : "更新" }}</button>
       </header>
       <p v-if="status?.at === 'refresh'" class="error">{{ status.text }}</p>
       <p v-if="!list" class="empty">点"更新"列出最近 30 条。</p>
       <template v-else>
         <div class="row">
+          <button type="button" class="btn compact" :disabled="!open.length" @click="picked = new Set(open.slice(0, quickPick).map(key))">选最近 {{ quickPick }} 条未投递</button>
           <button type="button" class="btn compact" :disabled="!open.length" @click="picked = new Set(open.slice(0, batch).map(key))">全选未投递(最多 {{ batch }})</button>
           <button type="button" class="btn compact" :disabled="!picked.size" @click="picked = new Set()">清空</button>
           <span class="grow meta">已选 {{ picked.size }} / {{ batch }}</span>

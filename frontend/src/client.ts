@@ -138,3 +138,17 @@ export function tokens(count: number): string {
   if (count < 1_000_000) return `${(count / 1000).toFixed(count >= 100_000 ? 0 : 1)}k`;
   return `${(count / 1_000_000).toFixed(2)}M`;
 }
+
+export function usd(amount: number, exact = false): string {
+  const value = Number.isFinite(amount) && amount > 0 ? amount : 0;
+  const text = value === 0 ? "$0.00" : value >= 0.1 ? `$${value.toFixed(2)}` : `$${value.toFixed(3)}`;
+  return exact || value === 0 ? text : `≈ ${text}`;
+}
+
+export function uncachedInput(u: Schemas["AiUsage"]): number {
+  return Math.max(0, u.input_tokens - u.cache_read_tokens - u.cache_write_tokens);
+}
+
+export function cacheHitPercent(u: Schemas["AiUsage"]): number {
+  return u.input_tokens > 0 ? Math.round((u.cache_read_tokens / u.input_tokens) * 100) : 0;
+}
