@@ -2,9 +2,15 @@
 /* eslint-disable vue/no-v-html -- markdown-it runs with html disabled, so only its own escaped output is injected. */
 import "katex/dist/katex.min.css";
 import MarkdownIt from "markdown-it";
-import { computed, ref, watchEffect } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watchEffect } from "vue";
 
 import { fileUrl } from "../client";
+
+interface HeadingItem {
+  id: string;
+  level: 2 | 3;
+  text: string;
+}
 
 // `seekable` is set while a player is on screen; only then are timestamps made clickable.
 const props = defineProps<{ source: string; base: string; assets: Record<string, string>; seekable?: boolean }>();
@@ -82,7 +88,11 @@ md.renderer.rules.image = (tokens, index, options, env, self) => {
   const path = name !== undefined && Object.hasOwn(props.assets, name) ? props.assets[name] : undefined;
   if (!token || path === undefined) return md.utils.escapeHtml(self.renderInlineAsText(token?.children ?? [], options, env));
   token.attrSet("src", fileUrl(props.base, path));
-  return image(tokens, index, options, env, self);
+  token.attrSet("loading", "lazy");
+  const img = image(tokens, index, options, env, self);
+  const alt = self.renderInlineAsText(token.children ?? [], options, env).trim();
+  if (!alt) return img;
+  return `<figure class="md-figure">${img}<figcaption>${md.utils.escapeHtml(alt)}</figcaption></figure>`;
 };
 
 // Notes cite video time as `[MM:SS]` or `[H:MM:SS]`; the transcript heads each section with the
@@ -119,6 +129,41 @@ md.core.ruler.push("algorithms", (state) => {
     const outer = quotes[quotes.length - 1];
     if (outer !== undefined) state.tokens[outer]?.attrSet("class", "algo");
   });
+});
+
+interface TextToken {
+  readonly type: string;
+  readonly content: string;
+  readonly children: readonly TextToken[] | null;
+}
+
+function headingText(tokens: readonly TextToken[]): string {
+  return tokens.map((token) => {
+    if (token.type === "text" || token.type === "code_inline" || token.type === "math_inline") return token.content;
+    if (token.type === "softbreak" || token.type === "hardbreak") return " ";
+    if (token.type === "image") return headingText(token.children ?? []);
+    return "";
+  }).join("");
+}
+
+function collectHeadings(env: unknown): HeadingItem[] | undefined {
+  if (typeof env !== "object" || env === null || !("headings" in env)) return undefined;
+  return Array.isArray(env.headings) ? (env.headings as HeadingItem[]) : undefined;
+}
+
+md.core.ruler.push("headings", (state) => {
+  const headings = collectHeadings(state.env);
+  let seq = 0;
+  for (let i = 0; i < state.tokens.length; i += 1) {
+    const block = state.tokens[i];
+    if (!block || block.type !== "heading_open" || (block.tag !== "h2" && block.tag !== "h3")) continue;
+    seq += 1;
+    const id = `sec-${seq}`;
+    block.attrSet("id", id);
+    const inline = state.tokens[i + 1];
+    const text = inline?.type === "inline" ? headingText(inline.children ?? []).trim() : "";
+    if (headings && text) headings.push({ id, level: block.tag === "h2" ? 2 : 3, text });
+  }
 });
 
 md.core.ruler.push("timestamps", (state) => {
@@ -166,10 +211,67 @@ md.renderer.rules.timestamp = (tokens, index) => {
   return `<button type="button" class="stamp" data-seconds="${md.utils.escapeHtml(seconds)}" title="跳到视频的这一刻">${md.utils.escapeHtml(token?.content ?? "")}</button>`;
 };
 
-function pick(event: MouseEvent): void {
-  const stamp = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-seconds]") : null;
-  if (stamp) emit("seek", Number(stamp.dataset.seconds));
+const lightbox = ref<{ src: string; alt: string } | null>(null);
+const dialog = ref<HTMLDialogElement>();
+const showTop = ref(false);
+
+function openLightbox(src: string, alt: string): void {
+  lightbox.value = { src, alt };
+  const el = dialog.value;
+  if (el && !el.open) el.showModal();
 }
+
+function closeLightbox(): void {
+  dialog.value?.close();
+}
+
+function onDialogClose(): void {
+  lightbox.value = null;
+}
+
+function onDialogClick(event: MouseEvent): void {
+  if (event.target === dialog.value) closeLightbox();
+}
+
+function pick(event: MouseEvent): void {
+  const target = event.target instanceof Element ? event.target : null;
+  if (!target) return;
+  const stamp = target.closest<HTMLElement>("[data-seconds]");
+  if (stamp) {
+    emit("seek", Number(stamp.dataset.seconds));
+    return;
+  }
+  const img = target.closest("img");
+  const src = img ? img.currentSrc || img.src : "";
+  if (img && src) {
+    event.preventDefault();
+    event.stopPropagation();
+    openLightbox(src, img.alt);
+  }
+}
+
+function jump(event: MouseEvent, id: string): void {
+  event.preventDefault();
+  document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function onScroll(): void {
+  showTop.value = window.scrollY > 600;
+}
+
+function toTop(): void {
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+onMounted(() => {
+  onScroll();
+  window.addEventListener("scroll", onScroll, { passive: true });
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("scroll", onScroll);
+  if (dialog.value?.open) dialog.value.close();
+});
 
 // Papers and notes write formulas as $…$ and $$…$$, which Obsidian renders. KaTeX is large and only
 // papers need it, so it loads the first time a source has a dollar sign; until then formulas show
@@ -193,7 +295,9 @@ watchEffect(() => {
 const parts = computed(() => {
   const front = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(props.source);
   const body = front ? props.source.slice(front[0].length) : props.source;
-  return { front: front?.[1] ?? "", html: md.render(body), math: math.value };
+  const headings: HeadingItem[] = [];
+  const html = md.render(body, { headings });
+  return { front: front?.[1] ?? "", html, headings, math: math.value };
 });
 </script>
 
@@ -202,5 +306,24 @@ const parts = computed(() => {
     <summary>属性</summary>
     <pre>{{ parts.front }}</pre>
   </details>
+  <details v-if="parts.headings.length >= 3" class="toc">
+    <summary>目录 ({{ parts.headings.length }} 节)</summary>
+    <nav aria-label="文章目录">
+      <a
+        v-for="item in parts.headings" :key="item.id" :href="`#${item.id}`"
+        :class="{ sub: item.level === 3 }" @click="jump($event, item.id)"
+      >
+        {{ item.text }}
+      </a>
+    </nav>
+  </details>
   <div class="markdown" @click="pick" v-html="parts.html" />
+  <dialog ref="dialog" class="lightbox" aria-label="图片预览" @click="onDialogClick" @close="onDialogClose">
+    <div v-if="lightbox" class="lightbox-body">
+      <button type="button" class="lightbox-close" aria-label="关闭预览" @click="closeLightbox">×</button>
+      <img :src="lightbox.src" :alt="lightbox.alt">
+      <p v-if="lightbox.alt" class="lightbox-caption">{{ lightbox.alt }}</p>
+    </div>
+  </dialog>
+  <button v-if="showTop" type="button" class="back-top" aria-label="回到顶部" @click="toTop">↑ 顶部</button>
 </template>

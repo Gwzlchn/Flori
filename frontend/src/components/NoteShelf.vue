@@ -75,7 +75,7 @@ function author(job: Job): string | undefined {
 
 function facts(job: Job): string {
   return [
-    platformText[job.platform], author(job), job.published,
+    author(job), job.published,
     job.duration_ms == null ? undefined : duration(Math.round(job.duration_ms / 1000)),
   ].filter(Boolean).join(" · ");
 }
@@ -138,7 +138,10 @@ function facts(job: Job): string {
           <li v-for="job in group.rows" :key="job.id">
             <a class="note-row" :href="`/jobs/${job.id}`">
               <span class="title">{{ job.title || job.source_id }}</span>
-              <small class="meta">{{ facts(job) }}</small>
+              <small class="meta note-facts">
+                <span class="pill note-platform">{{ platformText[job.platform] }}</span>
+                <template v-if="facts(job)">{{ facts(job) }}</template>
+              </small>
               <small v-if="job.description" class="about">{{ job.description }}</small>
             </a>
           </li>
