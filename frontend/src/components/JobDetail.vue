@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 
 import {
   api, duration, failedAt, failure, fileLabel, fileText, fileUrl, isActive, jobStatusText, platformText, seconds, shortTime,
-  stepLabel, stepStatusText, tokens, type Schemas,
+  stepLabel, stepStatusText, tokens, usd, type Schemas,
 } from "../client";
 import JobMeta from "./JobMeta.vue";
 import MarkdownView from "./MarkdownView.vue";
@@ -21,9 +21,12 @@ const skipText: Record<string, string> = { chinese: "原文是中文,不需要�
 const callFileText: Record<string, string> = {
   "prompt.md": "发出的 prompt", "call.json": "调用信息", "out.json": "原始输出", "out.txt": "原始输出", "err.txt": "stderr 末尾",
 };
-const transcriptSource: Record<string, string> = { manual: "人工字幕", ai: "B站 AI 字幕" };
 const htmlSource: Record<string, string> = { arxiv: "arXiv 官方 HTML", ar5iv: "ar5iv" };
 const translationSource: Record<string, string> = { ai: "AI 翻译", subtitle: "中文人工字幕" };
+
+function exactCost(usage: Schemas["AiUsage"]): boolean {
+  return usage.cost_usd != null && Math.abs(usage.cost_usd - (usage.estimated_cost_usd ?? 0)) < 1e-6;
+}
 
 // A few manifest meta values with Chinese labels; abstract, authors, title and vault_path stay out.
 // skipped_reason and untranslated_blocks have their own sentences below the step.
@@ -39,15 +42,12 @@ function metaChips(meta: Schemas["StepInfo"]["meta"]): string[] {
   const transcribeTool = text("tool");
   if (origin === "ai") chips.push(`转写来源 AI 视频直读${transcribeTool ? `(${transcribeTool})` : ""}`);
   else if (origin === "ai+subtitle") chips.push(`转写来源 AI${transcribeTool ? `(${transcribeTool})` : ""}(含参考字幕)`);
-  else if (origin === "whisper") chips.push("转写来源 whisper");
-  else if (origin === "subtitle") chips.push(`转写来源 ${transcriptSource[text("subtitle_kind") ?? ""] ?? "字幕"}`);
   const model = text("model");
   if (model) chips.push(`模型 ${model}`);
   const windows = number("windows");
   if (windows !== undefined) chips.push(`${windows} 窗口`);
   const language = text("language");
-  const probability = number("language_probability");
-  if (language) chips.push(`语言 ${language}${probability === undefined ? "" : ` (${(probability * 100).toFixed(1)}%)`}`);
+  if (language) chips.push(`语言 ${language}`);
   if (text("subtitle_language")) chips.push(`字幕语言 ${text("subtitle_language")}`);
   if (text("version")) chips.push(`arXiv 版本 ${text("version")}`);
   if (text("primary_category")) chips.push(`分类 ${text("primary_category")}`);
@@ -132,6 +132,12 @@ const rows = computed(() => (detail.value?.steps ?? []).map((step) => {
 }));
 const total = computed(() => rows.value.reduce((sum, row) => sum + (row.seconds ?? 0), 0));
 const failedStep = computed(() => detail.value?.steps.find((step) => step.status === "failed"));
+const stepsSummary = computed(() => {
+  const list = detail.value?.steps ?? [];
+  const done = list.filter((step) => step.status === "succeeded").length;
+  const base = `步骤 · ${done}/${list.length}`;
+  return total.value > 0 ? `${base} · ${duration(total.value)}` : base;
+});
 
 function rank(name: string): number {
   const index = docOrder.indexOf(name);
@@ -281,9 +287,11 @@ onBeforeUnmount(() => {
           <template v-if="total > 0 && failedStep"> · </template>
           <span v-if="failedStep" class="danger">{{ failedAt(failedStep.name) }}</span>
         </p>
-        <p v-if="detail.vault_path" class="meta">已发布到 {{ detail.vault_path }}</p>
       </div>
       <div class="row">
+        <a v-if="detail.ai_usage" class="pill header-chip" :href="`/jobs/${job.id}/meta`">
+          AI {{ tokens(detail.ai_usage.total_tokens) }} · {{ usd(detail.ai_usage.estimated_cost_usd ?? 0, exactCost(detail.ai_usage)) }}
+        </a>
         <span class="pill" :class="`state-${job.status}`">{{ jobStatusText[job.status] }}</span>
         <a v-if="detail.obsidian_uri" class="btn primary" :href="detail.obsidian_uri">在 Obsidian 中打开</a>
         <button v-if="job.status === 'failed' || job.status === 'canceled'" class="btn" :disabled="busy" @click="act('retry')">重试</button>
@@ -319,59 +327,64 @@ onBeforeUnmount(() => {
 
       <aside class="stack">
         <section class="card">
-          <h2>步骤</h2>
-          <ol class="steps">
-            <li v-for="{ step, chips, log: stepLog, last, seconds: spent } in rows" :key="step.seq">
-              <div class="row">
-                <b class="grow">{{ stepLabel(step.name) }}</b>
-                <small v-if="spent !== undefined" class="meta">{{ duration(spent) }}</small>
-                <small v-if="step.attempts > 0" class="meta">尝试 {{ step.attempts }} 次</small>
-                <span v-if="step.exit_code === 30" class="pill state-failed">凭据失效</span>
-                <span class="pill" :class="`state-${step.status}`">{{ stepStatusText[step.status] }}</span>
-              </div>
-              <p v-if="step.error" class="error">{{ step.error }}</p>
-              <p v-if="step.skipped_reason" class="meta">{{ skipText[step.skipped_reason] ?? `已跳过:${step.skipped_reason}` }}</p>
-              <p v-if="untranslated(step) > 0" class="meta">{{ untranslated(step) }} 段未译,保留原文</p>
-              <div v-if="chips.length" class="chips">
-                <span v-for="chip in chips" :key="chip" class="chip">{{ chip }}</span>
-              </div>
-              <div v-if="step.files.length" class="step-files">
-                <a v-for="file in step.files" :key="file.path" :href="fileUrl(detail.preview_base, file.path)" target="_blank" rel="noopener">
-                  {{ fileLabel(file.name, step.name === "translate" ? step.meta : undefined) }}
-                </a>
-              </div>
-              <p v-if="step.status === 'running' && last" class="meta tail">{{ last }}</p>
-              <details v-if="stepLog" class="step-log">
-                <summary class="meta">本步日志</summary>
-                <pre class="log">{{ stepLog }}</pre>
-              </details>
-              <details v-if="step.ai_calls.length" class="step-log">
-                <summary class="meta">AI 调用 {{ step.ai_calls.length }} 次</summary>
-                <details v-for="call in step.ai_calls" :key="call.name" class="ai-call" @toggle="openCall(call, $event)">
-                  <summary class="meta">
-                    第 {{ call.attempt }} 次尝试 · 第 {{ call.index }} 次调用
-                    <template v-if="call.tool && call.model"> · {{ call.tool }}/{{ call.model }}</template>
-                    <template v-if="call.duration_ms != null"> · {{ duration(Math.round(call.duration_ms / 1000)) }}</template>
-                    <template v-if="call.usage"> · {{ tokens(call.usage.total_tokens) }} tok ({{ tokens(call.usage.input_tokens) }} in / {{ tokens(call.usage.output_tokens) }} out)</template>
-                  </summary>
-                  <div v-for="path in call.files" :key="path" class="ai-file">
-                    <div class="row">
-                      <small class="meta grow">{{ callFileKind(path) }}</small>
-                      <a class="meta" :href="fileUrl(detail.preview_base, path)" target="_blank" rel="noopener">原文件</a>
-                    </div>
-                    <p v-if="!callTexts.has(path)" class="meta">加载中…</p>
-                    <p v-else-if="callTexts.get(path) === null" class="error">加载失败。</p>
-                    <pre v-else class="log">{{ callTexts.get(path) || "(空)" }}</pre>
-                    <div v-if="sentImages(path).length" class="thumbs">
-                      <a v-for="image in sentImages(path)" :key="image" :href="fileUrl(detail.preview_base, image)" target="_blank" rel="noopener">
-                        <img :src="fileUrl(detail.preview_base, image)" :alt="image" loading="lazy">
-                      </a>
-                    </div>
-                  </div>
+          <details :open="job.status !== 'succeeded'">
+            <summary class="fold">{{ stepsSummary }}</summary>
+            <ol class="steps">
+              <li v-for="{ step, chips, log: stepLog, last, seconds: spent } in rows" :key="step.seq">
+                <div class="row">
+                  <b class="grow">{{ stepLabel(step.name) }}</b>
+                  <small v-if="spent !== undefined" class="meta">{{ duration(spent) }}</small>
+                  <small v-if="step.attempts > 0" class="meta">尝试 {{ step.attempts }} 次</small>
+                  <span v-if="step.exit_code === 30" class="pill state-failed">凭据失效</span>
+                  <span class="pill" :class="`state-${step.status}`">{{ stepStatusText[step.status] }}</span>
+                </div>
+                <p v-if="step.ai_usage" class="meta">
+                  AI {{ tokens(step.ai_usage.total_tokens) }} tok · {{ usd(step.ai_usage.estimated_cost_usd ?? 0, exactCost(step.ai_usage)) }}
+                </p>
+                <p v-if="step.error" class="error">{{ step.error }}</p>
+                <p v-if="step.skipped_reason" class="meta">{{ skipText[step.skipped_reason] ?? `已跳过:${step.skipped_reason}` }}</p>
+                <p v-if="untranslated(step) > 0" class="meta">{{ untranslated(step) }} 段未译,保留原文</p>
+                <div v-if="chips.length" class="chips">
+                  <span v-for="chip in chips" :key="chip" class="chip">{{ chip }}</span>
+                </div>
+                <div v-if="step.files.length" class="step-files">
+                  <a v-for="file in step.files" :key="file.path" :href="fileUrl(detail.preview_base, file.path)" target="_blank" rel="noopener">
+                    {{ fileLabel(file.name, step.name === "translate" ? step.meta : undefined) }}
+                  </a>
+                </div>
+                <p v-if="step.status === 'running' && last" class="meta tail">{{ last }}</p>
+                <details v-if="stepLog" class="step-log">
+                  <summary class="meta">本步日志</summary>
+                  <pre class="log">{{ stepLog }}</pre>
                 </details>
-              </details>
-            </li>
-          </ol>
+                <details v-if="step.ai_calls.length" class="step-log">
+                  <summary class="meta">AI 调用 {{ step.ai_calls.length }} 次</summary>
+                  <details v-for="call in step.ai_calls" :key="call.name" class="ai-call" @toggle="openCall(call, $event)">
+                    <summary class="meta">
+                      第 {{ call.attempt }} 次尝试 · 第 {{ call.index }} 次调用
+                      <template v-if="call.tool && call.model"> · {{ call.tool }}/{{ call.model }}</template>
+                      <template v-if="call.duration_ms != null"> · {{ duration(Math.round(call.duration_ms / 1000)) }}</template>
+                      <template v-if="call.usage"> · {{ tokens(call.usage.total_tokens) }} tok · {{ usd(call.usage.estimated_cost_usd ?? 0, call.usage.cost_usd != null) }}</template>
+                    </summary>
+                    <div v-for="path in call.files" :key="path" class="ai-file">
+                      <div class="row">
+                        <small class="meta grow">{{ callFileKind(path) }}</small>
+                        <a class="meta" :href="fileUrl(detail.preview_base, path)" target="_blank" rel="noopener">原文件</a>
+                      </div>
+                      <p v-if="!callTexts.has(path)" class="meta">加载中…</p>
+                      <p v-else-if="callTexts.get(path) === null" class="error">加载失败。</p>
+                      <pre v-else class="log">{{ callTexts.get(path) || "(空)" }}</pre>
+                      <div v-if="sentImages(path).length" class="thumbs">
+                        <a v-for="image in sentImages(path)" :key="image" :href="fileUrl(detail.preview_base, image)" target="_blank" rel="noopener">
+                          <img :src="fileUrl(detail.preview_base, image)" :alt="image" loading="lazy">
+                        </a>
+                      </div>
+                    </div>
+                  </details>
+                </details>
+              </li>
+            </ol>
+          </details>
         </section>
       </aside>
     </div>

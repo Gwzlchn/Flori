@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { computed } from "vue";
 
-import { bytes, duration, fileLabel, fileUrl, jobStatusText, platformText, shortTime, tokens, type Schemas } from "../client";
+import {
+  bytes, cacheHitPercent, duration, fileLabel, fileUrl, jobStatusText, platformText, shortTime, stepLabel, tokens,
+  uncachedInput, usd, type Schemas,
+} from "../client";
 
 const props = defineProps<{
   detail: Schemas["JobDetail"]; domain: string | undefined; collection: string | undefined; spent: number;
@@ -10,7 +13,6 @@ const props = defineProps<{
 // Every value is shown as plain text; href only takes the links the server built.
 type Row = { label: string; text: string; href?: string; newTab?: boolean; pill?: string };
 
-const transcriptSource: Record<string, string> = { manual: "人工字幕", ai: "B站 AI 字幕" };
 const htmlSource: Record<string, string> = { arxiv: "arXiv 官方 HTML", ar5iv: "ar5iv" };
 const translationSource: Record<string, string> = { ai: "AI 翻译", subtitle: "中文人工字幕" };
 const languageText: Record<string, string> = {
@@ -38,16 +40,67 @@ function list(meta: Meta, key: string): string[] {
   return Array.isArray(value) ? value.filter((item) => item.trim()) : [];
 }
 
-function language(code: string | undefined, probability?: number): string | undefined {
+function language(code: string | undefined): string | undefined {
   if (!code || code === "unknown") return undefined;
-  const name = languageText[code] ?? code;
-  return probability === undefined ? name : `${name} (${(probability * 100).toFixed(1)}%)`;
+  return languageText[code] ?? code;
+}
+
+function exactCost(usage: Schemas["AiUsage"]): boolean {
+  return usage.cost_usd != null && Math.abs(usage.cost_usd - (usage.estimated_cost_usd ?? 0)) < 1e-6;
+}
+
+function formatOutput(usage: Schemas["AiUsage"]): string {
+  return usage.thinking_tokens > 0
+    ? `${tokens(usage.output_tokens)} (含 ${tokens(usage.thinking_tokens)})`
+    : tokens(usage.output_tokens);
 }
 
 // Rows without a value are left out.
 function rows(entries: [string, string | undefined, Partial<Row>?][]): Row[] {
   return entries.flatMap(([label, value, extra]) => (value ? [{ label, text: value, ...extra }] : []));
 }
+
+function stepToolModel(step: Schemas["StepInfo"]): string {
+  const models = [...new Set(step.ai_calls.flatMap((call) => {
+    if (call.tool && call.model) return [`${call.tool}/${call.model}`];
+    return call.model ? [call.model] : [];
+  }))];
+  if (models.length) return models.join(", ");
+  const ai = props.detail.ai;
+  if (!ai) return "-";
+  if (step.name === "video-transcribe" && ai.transcribe_tool) {
+    return ai.model_transcribe ? `${ai.transcribe_tool}/${ai.model_transcribe}` : ai.transcribe_tool;
+  }
+  if (step.name === "note") return `${ai.tool}/${ai.model_note}`;
+  if (step.name === "translate") return `${ai.translate_tool ?? ai.tool}/${ai.model_translate}`;
+  return "-";
+}
+
+const aiSteps = computed(() => props.detail.steps
+  .filter((step) => step.ai_usage != null || step.ai_calls.length > 0)
+  .map((step) => {
+    const callMs = step.ai_calls.reduce((sum, call) => sum + (call.duration_ms ?? 0), 0);
+    const hasCallMs = step.ai_calls.some((call) => call.duration_ms != null);
+    const durationMs = hasCallMs
+      ? callMs
+      : step.started && step.finished
+        ? Math.max(0, Date.parse(step.finished) - Date.parse(step.started))
+        : null;
+    return {
+      name: step.name,
+      label: stepLabel(step.name),
+      toolModel: stepToolModel(step),
+      calls: step.ai_calls.length,
+      durationMs,
+      usage: step.ai_usage ?? undefined,
+    };
+  }));
+
+const aiTotals = computed(() => {
+  const calls = aiSteps.value.reduce((sum, row) => sum + row.calls, 0);
+  const durationMs = aiSteps.value.reduce((sum, row) => sum + (row.durationMs ?? 0), 0);
+  return { calls, durationMs, hasDuration: aiSteps.value.some((row) => row.durationMs != null) };
+});
 
 const content = computed((): Row[] => {
   const { job } = props.detail;
@@ -63,20 +116,12 @@ const content = computed((): Row[] => {
   const fps = number(fetched, "fps");
   const size = number(fetched, "filesize_bytes");
   const origin = text(transcribed, "origin");
-  const kind = text(transcribed, "subtitle_kind");
   const source = origin === "ai"
     ? "AI 视频直读"
     : origin === "ai+subtitle"
       ? "AI 视频直读(含参考字幕)"
-      : origin === "whisper"
-        ? "whisper"
-        : origin === "subtitle"
-          ? transcriptSource[kind ?? ""] ?? "字幕"
-          : undefined;
-  const subtitle = text(fetched, "subtitle_language") ?? (origin === "subtitle" ? text(transcribed, "language") : undefined);
-  const spoken = video
-    ? language(text(transcribed, "language"), number(transcribed, "language_probability"))
-    : language(text(translated, "language"));
+      : undefined;
+  const spoken = video ? language(text(transcribed, "language")) : language(text(translated, "language"));
   const categories = list(fetched, "categories");
   const html = text(fetched, "html_source");
   const translation = text(translated, "translation_source");
@@ -96,7 +141,7 @@ const content = computed((): Row[] => {
     ["标签", list(fetched, "tags").join("、")],
     ["语言", spoken],
     ["转写来源", source],
-    ["字幕语言", source && origin === "subtitle" ? language(subtitle) : undefined],
+    ["字幕语言", language(text(fetched, "subtitle_language"))],
     ["中文译文来源", translation ? translationSource[translation] ?? translation : undefined],
     ["arXiv 版本", text(fetched, "version")],
     ["分类", categories.length ? categories.join("、") : text(fetched, "primary_category")],
@@ -109,7 +154,7 @@ const content = computed((): Row[] => {
 });
 
 const processing = computed((): Row[] => {
-  const { job, ai, ai_usage: usage, steps } = props.detail;
+  const { job, ai, steps } = props.detail;
   const calls = steps.reduce((sum, step) => sum + step.ai_calls.length, 0);
   const models = ai && [ai.tool, `模型 ${ai.model_note}`, `CLI ${ai.cli_version}`].join(" · ");
   const translation = ai && job.translate === "auto" && [
@@ -121,15 +166,6 @@ const processing = computed((): Row[] => {
     ai.transcribe_tool,
     ai.model_transcribe ? `模型 ${ai.model_transcribe}` : undefined,
     ai.transcribe_cli_version ? `CLI ${ai.transcribe_cli_version}` : undefined,
-  ].filter(Boolean).join(" · ");
-  const usageText = usage && [
-    `总 ${tokens(usage.total_tokens)}`,
-    `输入 ${tokens(usage.input_tokens)}`,
-    usage.cache_read_tokens > 0 ? `缓存读 ${tokens(usage.cache_read_tokens)}` : undefined,
-    usage.cache_write_tokens > 0 ? `缓存写 ${tokens(usage.cache_write_tokens)}` : undefined,
-    `输出 ${tokens(usage.output_tokens)}`,
-    usage.thinking_tokens > 0 ? `思考 ${tokens(usage.thinking_tokens)}` : undefined,
-    usage.cost_usd != null ? `费用 $${usage.cost_usd.toFixed(4)}` : undefined,
   ].filter(Boolean).join(" · ");
   return rows([
     ["任务序号", `#${job.id}`],
@@ -145,7 +181,6 @@ const processing = computed((): Row[] => {
     ["翻译引擎与模型", translation || undefined],
     ["转写引擎与模型", transcribe || undefined],
     ["AI 调用次数", calls > 0 ? `${calls} 次` : undefined],
-    ["AI Token 用量", usageText || undefined],
     ["vault 路径", props.detail.vault_path ?? undefined],
     ["Obsidian 链接", props.detail.obsidian_uri ?? undefined, { href: props.detail.obsidian_uri ?? "" }],
   ]);
@@ -158,6 +193,49 @@ const cards = computed(() => [
 </script>
 
 <template>
+  <section v-if="aiSteps.length || detail.ai_usage" class="card stack">
+    <h2>AI 费用与用量明细</h2>
+    <div class="scroll">
+      <table class="grid">
+        <thead>
+          <tr>
+            <th>步骤</th>
+            <th>引擎 / 模型</th>
+            <th>调用</th>
+            <th>耗时</th>
+            <th>新输入</th>
+            <th>缓存读 (命中率%)</th>
+            <th>输出 (含思考)</th>
+            <th>费用</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="row in aiSteps" :key="row.name">
+            <th scope="row">{{ row.label }}</th>
+            <td><code>{{ row.toolModel }}</code></td>
+            <td>{{ row.calls }}</td>
+            <td>{{ row.durationMs == null ? "-" : duration(Math.round(row.durationMs / 1000)) }}</td>
+            <td>{{ row.usage ? tokens(uncachedInput(row.usage)) : "-" }}</td>
+            <td>{{ row.usage ? `${tokens(row.usage.cache_read_tokens)} (${cacheHitPercent(row.usage)}%)` : "-" }}</td>
+            <td>{{ row.usage ? formatOutput(row.usage) : "-" }}</td>
+            <td><b>{{ row.usage ? usd(row.usage.estimated_cost_usd ?? 0, exactCost(row.usage)) : "-" }}</b></td>
+          </tr>
+          <tr v-if="detail.ai_usage">
+            <th scope="row">合计</th>
+            <td>-</td>
+            <td>{{ aiTotals.calls }}</td>
+            <td>{{ aiTotals.hasDuration ? duration(Math.round(aiTotals.durationMs / 1000)) : "-" }}</td>
+            <td>{{ tokens(uncachedInput(detail.ai_usage)) }}</td>
+            <td>{{ tokens(detail.ai_usage.cache_read_tokens) }} ({{ cacheHitPercent(detail.ai_usage) }}%)</td>
+            <td>{{ formatOutput(detail.ai_usage) }}</td>
+            <td><b>{{ usd(detail.ai_usage.estimated_cost_usd ?? 0, exactCost(detail.ai_usage)) }}</b></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="meta">Claude CLI 上报为实付费用;agy / codex 为按官方 API 单价折算的等效费用(≈)。</p>
+  </section>
+
   <section v-for="card in cards" :key="card.heading" class="card">
     <h2>{{ card.heading }}</h2>
     <table class="kv">
