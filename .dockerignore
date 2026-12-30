@@ -1,5 +1,6 @@
 # Build context is the repo root. Only the tools inputs and the host-built app pieces are needed.
 *
+!config/
 !steps/
 !docker/claude.json
 !target/release/flori
