@@ -179,11 +179,17 @@ fn sections_round_trip_through_the_frames_step() {
     let sections = vec![
         Section {
             start_ms: 0,
-            frames: vec!["frame-0.jpg".into()],
+            heading: "Intro".into(),
+            frames: vec![Frame {
+                file: "frame-0.jpg".into(),
+                ms: 0,
+                caption: "Diagram".into(),
+            }],
             text: "hello".into(),
         },
         Section {
             start_ms: 30_000,
+            heading: String::new(),
             frames: vec![],
             text: "  ".into(),
         },

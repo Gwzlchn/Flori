@@ -86,7 +86,7 @@ fn the_override_replaces_the_built_in_text_and_the_requirement_goes_last() {
     for name in [
         PromptName::NoteArxiv,
         PromptName::NoteImages,
-        PromptName::Punctuate,
+        PromptName::VideoTranscribe,
     ] {
         let prompt = Prompt::load(&env, name).unwrap();
         assert_eq!((prompt.text.as_str(), prompt.domain), (builtin(name), None));
@@ -109,8 +109,8 @@ fn the_override_replaces_the_built_in_text_and_the_requirement_goes_last() {
             "note-arxiv.md",
             "note-images.md",
             "note-video.md",
-            "punctuate.md",
-            "translate.md"
+            "translate.md",
+            "video-transcribe.md"
         ]
     );
 }
@@ -118,7 +118,7 @@ fn the_override_replaces_the_built_in_text_and_the_requirement_goes_last() {
 #[test]
 fn an_empty_requirement_file_is_no_requirement() {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("punctuate.domain.md"), " \n").unwrap();
-    let prompt = Prompt::load(&env_with(dir.path()), PromptName::Punctuate).unwrap();
+    fs::write(dir.path().join("video-transcribe.domain.md"), " \n").unwrap();
+    let prompt = Prompt::load(&env_with(dir.path()), PromptName::VideoTranscribe).unwrap();
     assert_eq!(prompt.domain, None);
 }

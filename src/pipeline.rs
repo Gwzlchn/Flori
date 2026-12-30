@@ -41,11 +41,41 @@ pub enum TranslateMode {
     Off,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum AiTool {
-    Claude,
+    Agy,
     Codex,
+    Claude,
+}
+
+impl AiTool {
+    pub const ALL: [AiTool; 3] = [AiTool::Agy, AiTool::Codex, AiTool::Claude];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AiTool::Agy => "agy",
+            AiTool::Codex => "codex",
+            AiTool::Claude => "claude",
+        }
+    }
+}
+
+impl fmt::Display for AiTool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AiTool {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        AiTool::ALL
+            .into_iter()
+            .find(|tool| tool.as_str() == s)
+            .ok_or_else(|| format!("AI tool must be agy, codex or claude, got {s:?}"))
+    }
 }
 
 /// Feed source kinds a collection can bind. Parsing normalizes the URL per kind.
@@ -74,9 +104,9 @@ pub enum StepName {
     Publish,
 }
 
-/// The prompts AI steps send, each a file in prompts/ and in `jobs/<id>/prompts/`. note sends
-/// note-video or note-arxiv, followed by note-images when images go along; translate sends
-/// translate, or punctuate for a Chinese video.
+/// The prompts AI steps send, each a file in prompts/ and in `jobs/<id>/prompts/`.
+/// video-transcribe reads the video directly; note sends note-video or note-arxiv, followed by
+/// note-images when images go along; translate sends translate.
 #[derive(
     Debug,
     Clone,
@@ -94,29 +124,29 @@ pub enum StepName {
 #[serde(rename_all = "kebab-case")]
 #[sqlx(rename_all = "kebab-case")]
 pub enum PromptName {
+    VideoTranscribe,
     NoteVideo,
     NoteArxiv,
     NoteImages,
     Translate,
-    Punctuate,
 }
 
 impl PromptName {
     pub const ALL: [PromptName; 5] = [
+        PromptName::VideoTranscribe,
         PromptName::NoteVideo,
         PromptName::NoteArxiv,
         PromptName::NoteImages,
         PromptName::Translate,
-        PromptName::Punctuate,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
+            PromptName::VideoTranscribe => "video-transcribe",
             PromptName::NoteVideo => "note-video",
             PromptName::NoteArxiv => "note-arxiv",
             PromptName::NoteImages => "note-images",
             PromptName::Translate => "translate",
-            PromptName::Punctuate => "punctuate",
         }
     }
 }
@@ -138,12 +168,11 @@ impl FromStr for PromptName {
     }
 }
 
-/// Global limit a step waits on. All steps share Semaphore(2); whisper and ai also hold
-/// their own Semaphore(1). Local steps skip the global limit.
+/// Global limit a step waits on. All steps share Semaphore(2); ai also holds its own
+/// Semaphore(1). Local steps skip the global limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resource {
     Net,
-    Whisper,
     Cpu,
     Ai,
     Local,
@@ -199,7 +228,7 @@ impl StepName {
         const MIN: u64 = 60;
         let (program, resource, timeout_s, attempts) = match self {
             StepName::VideoFetch => (StepProgram::BuiltIn, Resource::Net, 120 * MIN, 3),
-            StepName::VideoTranscribe => (StepProgram::BuiltIn, Resource::Whisper, 120 * MIN, 2),
+            StepName::VideoTranscribe => (StepProgram::BuiltIn, Resource::Ai, 120 * MIN, 1),
             StepName::VideoFrames => (StepProgram::BuiltIn, Resource::Cpu, 120 * MIN, 2),
             StepName::ArxivFetch => (
                 StepProgram::Python {
@@ -251,8 +280,7 @@ impl FromStr for StepName {
 }
 
 /// Steps of one job in execution order. `off` drops translate; `auto` always schedules it
-/// and the step itself decides: a Chinese paper is skipped with `meta.skipped_reason`, a Chinese
-/// video gets punctuation instead of a translation.
+/// and the step itself decides: a Chinese paper or video is skipped with `meta.skipped_reason`.
 pub fn plan(pipeline: Pipeline, translate: TranslateMode) -> Vec<StepSpec> {
     let names: &[StepName] = match pipeline {
         Pipeline::Video => &[
@@ -484,18 +512,28 @@ pub fn step_file(job_dir: &Path, step: StepName, name: &str) -> Result<PathBuf, 
     Ok(dir.join(rel))
 }
 
-/// Width of a section: video-frames groups text and keyframes into these windows, and translate
-/// places Chinese subtitle cues by the same windows.
-pub const SECTION_MS: u64 = 30_000;
+/// One extracted video keyframe inside a semantic section.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Frame {
+    /// Basename under video-frames' `assets/`.
+    pub file: String,
+    /// Actual frame timestamp in milliseconds.
+    pub ms: u64,
+    #[serde(default)]
+    pub caption: String,
+}
 
-/// One entry of video-frames' sections.json. `text` is the raw transcript; whoever writes it
-/// into Markdown escapes it with [`escape_markdown`].
+/// One semantic section of video-frames' sections.json. `text` and `heading` are raw text
+/// (paragraphs separated by `\n\n`); whoever writes them into Markdown escapes them with
+/// [`escape_markdown`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Section {
     pub start_ms: u64,
-    /// Basenames under video-frames' `assets/`.
-    pub frames: Vec<String>,
+    #[serde(default)]
+    pub heading: String,
+    pub frames: Vec<Frame>,
     pub text: String,
 }
 
@@ -503,6 +541,17 @@ impl Section {
     pub fn has_text(&self) -> bool {
         !self.text.trim().is_empty()
     }
+}
+
+/// Alt text that cannot end a Markdown image link early or turn into Obsidian syntax: no
+/// brackets, no backslash, and no `|`, which Obsidian reads as an image size.
+pub(crate) fn clean_alt(alt: &str) -> String {
+    let kept: String = alt
+        .chars()
+        .filter(|c| !matches!(c, '[' | ']' | '\\'))
+        .map(|c| if c == '|' { '/' } else { c })
+        .collect();
+    kept.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub fn read_sections(job_dir: &Path) -> Result<Vec<Section>, StepFailure> {

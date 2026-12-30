@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Fake `agy --input-format stream-json --output-format stream-json` for tests.
+stdin must be one NDJSON line `{"event":"user","message":{"content":"..."}}`.
+Logs each call to $HOME/fake-ai.log with cwd_entries so tests can verify symlinked media.
+Supports FAKE_AUTH, FAKE_RATE_LIMIT, FAKE_FAIL, FAKE_EMPTY, FAKE_HANG, FAKE_INVALID,
+FAKE_INVALID_ONCE, FAKE_VIDEO_TRANSCRIPT, FAKE_VIDEO_EMPTY, and default echo after
+`---FLORI-INPUT---`."""
+
+import json
+import os
+import sys
+import time
+
+args = sys.argv[1:]
+model = args[args.index("--model") + 1] if "--model" in args else None
+
+
+def reject(why):
+    print(f"fake agy: {why}", file=sys.stderr)
+    sys.exit(2)
+
+
+lines = [line for line in sys.stdin.read().splitlines() if line.strip()]
+if len(lines) != 1:
+    reject(f"{len(lines)} input events, want one user event")
+event = json.loads(lines[0])
+if event.get("event") != "user":
+    reject("event must be user")
+prompt = (event.get("message") or {}).get("content")
+if not isinstance(prompt, str):
+    reject("message.content must be a string")
+if model is None:
+    reject("--model is required in tests")
+
+with open(os.path.join(os.environ.get("HOME", "/tmp"), "fake-ai.log"), "a", encoding="utf-8") as log:
+    log.write(json.dumps({
+        "tool": "agy",
+        "model": model,
+        "args": args,
+        "bytes": len(prompt),
+        "prompt": prompt,
+        "cwd": os.getcwd(),
+        "cwd_entries": sorted(os.listdir(".")),
+    }, ensure_ascii=False) + "\n")
+
+
+def emit(obj):
+    print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+
+def reply(response, status="SUCCESS", error="", code=0):
+    emit({"event": "init", "conversation_id": "fake-conv", "init": {"cwd": os.getcwd()}})
+    emit({"event": "result", "result": {
+        "conversation_id": "fake-conv",
+        "status": status,
+        "response": response,
+        "error": error,
+        "duration_seconds": 0.1,
+        "num_turns": 1,
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    }})
+    sys.exit(code)
+
+
+if "FAKE_HANG" in prompt:
+    time.sleep(3600)
+if "FAKE_AUTH" in prompt:
+    reply("", status="ERROR", error="not signed in; run agy login", code=1)
+if "FAKE_RATE_LIMIT" in prompt:
+    reply("", status="ERROR", error="RESOURCE_EXHAUSTED: quota exceeded", code=1)
+if "FAKE_FAIL" in prompt:
+    reply("", status="ERROR", error="internal model error", code=1)
+if "FAKE_EMPTY" in prompt:
+    reply("")
+reask = "---FLORI-FEEDBACK---" in prompt
+if "FAKE_INVALID_ONCE" in prompt and not reask:
+    reply("not json")
+if "FAKE_INVALID" in prompt and "FAKE_INVALID_ONCE" not in prompt:
+    reply("not json")
+if "FAKE_VIDEO_EMPTY" in prompt:
+    reply(json.dumps({"language": "zh", "sections": []}, ensure_ascii=False))
+if "FAKE_VIDEO_TRANSCRIPT" in prompt:
+    start = 0
+    for line in prompt.splitlines():
+        if line.startswith("StartTime:"):
+            start = int(line.split(":", 1)[1].strip())
+    if "FAKE_VIDEO_BAD_ONCE" in prompt and not reask:
+        reply("not json")
+    lang = "en" if "FAKE_VIDEO_EN" in prompt else "zh"
+    heading = "核心原理" if lang == "zh" else "Core mechanism"
+    text = (
+        ["这是第一段完整的中文内容，用来验证标点和断句。", "这是第二段，讨论关键机制。"]
+        if lang == "zh"
+        else ["First clear English paragraph explaining the idea.", "Second paragraph with details."]
+    )
+    reply(json.dumps({
+        "language": lang,
+        "sections": [{
+            "start_ms": start,
+            "heading": heading,
+            "paragraphs": text,
+            "keyframes": [{"ms": start + 1000, "caption": "结构示意图，左侧输入右侧输出"}],
+        }],
+    }, ensure_ascii=False))
+marker = "---FLORI-INPUT---\n"
+reply(prompt.rsplit(marker, 1)[1] if marker in prompt else "# 笔记\n\n这是假笔记。\n")

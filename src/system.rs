@@ -9,7 +9,7 @@ use crate::{
     api::{SystemInfo, WeekUse},
     db,
     http::{AppState, Error},
-    pipeline::AiSpec,
+    pipeline::{AiSpec, AiTool},
 };
 
 /// The usage gate in CLAUDE.md: submissions a week has to reach.
@@ -32,24 +32,24 @@ pub async fn get_system(State(s): State<AppState>) -> Result<Json<SystemInfo>, E
     let tools = s.exec.tools();
     // Sizes of the filesystem under the data directory; a failed statvfs only blanks them.
     let disk = rustix::fs::statvfs(&config.data_dir).ok();
+    let ai_spec = |tool: AiTool| {
+        let models = config.models(tool);
+        AiSpec {
+            tool,
+            model_note: models.note.clone(),
+            model_translate: models.translate.clone(),
+            cli_version: tools.cli_version(tool).to_owned(),
+        }
+    };
     Ok(Json(SystemInfo {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         commit: COMMIT.to_owned(),
-        ai: AiSpec {
-            tool: config.ai_tool,
-            model_note: config.ai_model_note.clone(),
-            model_translate: config.ai_model_translate.clone(),
-            cli_version: tools.cli_version.clone(),
-        },
+        ai: ai_spec(config.ai_tool),
+        ai_tools: AiTool::ALL.into_iter().map(ai_spec).collect(),
+        video_model: config.agy_model_video.clone(),
         bili_login: config.bili_sessdata.is_some(),
         proxy: config.proxy.is_some(),
         ytdlp_version: tools.ytdlp_version.clone(),
-        whisper_model: config
-            .whisper_model
-            .file_name()
-            .unwrap_or(config.whisper_model.as_os_str())
-            .to_string_lossy()
-            .into_owned(),
         data_dir: config.data_dir.display().to_string(),
         vault_name: config.vault_name.clone(),
         disk_free_bytes: disk.as_ref().map(|d| d.f_bavail.saturating_mul(d.f_frsize)),

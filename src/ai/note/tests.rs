@@ -170,7 +170,7 @@ async fn a_paper_sends_its_captioned_figures_and_links_them() {
         fx.calls()[0]["prompt"]
             .as_str()
             .unwrap()
-            .contains("![中文描述](img:N)")
+            .contains("![中文视觉说明](img:N)")
     );
     let types: Vec<&str> = images
         .iter()
@@ -369,12 +369,16 @@ fn frame_sections(frames_per_section: u64, sections: u64) -> (String, Vec<String
     let mut names = Vec::new();
     let json: Vec<serde_json::Value> = (0..sections)
         .map(|s| {
-            let frames: Vec<String> = (0..frames_per_section)
-                .map(|f| format!("frame-{}.jpg", s * 30_000 + f * 10_000))
+            let frames: Vec<serde_json::Value> = (0..frames_per_section)
+                .map(|f| {
+                    let ms = s * 30_000 + f * 10_000;
+                    let file = format!("frame-{ms}.jpg");
+                    names.push(file.clone());
+                    serde_json::json!({"file": file, "ms": ms, "caption": ""})
+                })
                 .collect();
-            names.extend(frames.iter().cloned());
             let text = format!("Section {s} explains step {s} of the demo in some detail.");
-            serde_json::json!({"start_ms": s * 30_000, "frames": frames, "text": text})
+            serde_json::json!({"start_ms": s * 30_000, "heading": "", "frames": frames, "text": text})
         })
         .collect();
     (serde_json::Value::Array(json).to_string(), names)
@@ -428,7 +432,7 @@ async fn a_video_sends_every_keyframe_as_a_small_copy() {
     assert_eq!(times, every);
     assert!(note.contains("[1] 00:00 Section 0 explains step 0 of the demo in some detail.\n"));
     // The transcript itself still follows the list.
-    assert!(note.contains("\n[00:30] Section 1 explains"), "{note}");
+    assert!(note.contains("\n## [00:30]\nSection 1 explains"), "{note}");
 }
 
 #[test]
@@ -441,7 +445,12 @@ fn a_long_video_sends_at_most_the_api_image_limit() {
             fs::write(dir.path().join(&name), image_bytes("jpg", 10, 10)).unwrap();
             Section {
                 start_ms: s * 30_000,
-                frames: vec![name],
+                heading: String::new(),
+                frames: vec![crate::pipeline::Frame {
+                    file: name,
+                    ms: s * 30_000,
+                    caption: String::new(),
+                }],
                 text: String::new(),
             }
         })
@@ -458,7 +467,7 @@ async fn a_frame_label_keeps_150_characters_of_its_section() {
     let fx = Fixture::new(Pipeline::Video, AiTool::Claude);
     fx.step(1, StepName::VideoFetch, Some("Talk"), &[], &[], &[]);
     let long = "长".repeat(400);
-    let sections = serde_json::json!([{"start_ms": 0, "frames": ["frame-5000.jpg"], "text": long}]);
+    let sections = serde_json::json!([{"start_ms": 0, "heading": "", "frames": [{"file": "frame-5000.jpg", "ms": 5000, "caption": ""}], "text": long}]);
     let sections = sections.to_string();
     let files = [("sections", "sections.json", sections.as_str())];
     let dir = fx.step(
@@ -489,7 +498,7 @@ async fn a_video_without_frames_still_gets_a_note() {
     result.unwrap();
     assert_eq!(
         read_note(&out),
-        "标题:Talk\n\n[00:00] Hello there.\n[1:01:30] Bye.\n"
+        "标题:Talk\n\n## [00:00]\nHello there.\n\n## [1:01:30]\nBye.\n"
     );
     assert!(sent_images(&fx).is_empty());
 }

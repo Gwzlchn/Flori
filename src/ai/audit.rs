@@ -42,6 +42,7 @@ impl CallLog {
         argv: Vec<String>,
         prompt: &str,
         images: &[Image],
+        is_video: bool,
     ) -> Option<CallLog> {
         let var = |name: &str| {
             env.iter()
@@ -75,7 +76,7 @@ impl CallLog {
             "images": shown,
             "started": db::now(),
         });
-        let text = sent_text(tool, prompt, &shown);
+        let text = sent_text(tool, prompt, &shown, is_video);
         let claimed = claim(&dir, &format!("{step}-a{attempt}"), &call).and_then(|stem| {
             fs::write(dir.join(format!("{stem}.prompt.md")), text)?;
             Ok(stem)
@@ -140,14 +141,18 @@ impl CallLog {
     }
 }
 
-/// The text blocks of the message as the CLI got them, each image block written as `<image
-/// path>` where it went: claude gets `[N]` before each image, codex gets the images as files.
-fn sent_text(tool: AiTool, prompt: &str, images: &[String]) -> String {
+/// The text blocks of the message as the CLI got them, each media block written as `<image path>`
+/// or `<video path>` where it went.
+fn sent_text(tool: AiTool, prompt: &str, media: &[String], is_video: bool) -> String {
     let mut text = prompt.to_owned();
-    for (i, path) in images.iter().enumerate() {
+    for (i, path) in media.iter().enumerate() {
+        if is_video && i == 0 {
+            text.push_str(&format!("\n<video {path}>"));
+            continue;
+        }
         match tool {
             AiTool::Claude => text.push_str(&format!("\n[{}]\n<image {path}>", i + 1)),
-            AiTool::Codex => text.push_str(&format!("\n<image {path}>")),
+            AiTool::Codex | AiTool::Agy => text.push_str(&format!("\n<image {path}>")),
         }
     }
     text

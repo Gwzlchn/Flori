@@ -9,9 +9,9 @@
        Python:python3 -I $FLORI_STEPS_DIR/<script>.py <子命令> <job_dir> <out_dir>
 job_dir 只读:job.json、steps/<nn>-<name>/{manifest.json, 文件, assets/}
 out_dir steps/<nn>-<name>.tmp/,执行器建好的空目录;成功后原子 rename 为 steps/<nn>-<name>/;失败时整体删除,下次尝试重建
-cache   只有 video-fetch 与 translate 拿到 FLORI_CACHE_DIR=jobs/<id>/cache/<name>/(可写,各用各的;不在步骤目录里,跨尝试与手动重试保留)
-ai      note 与 translate 拿到 FLORI_AI_LOG_DIR=jobs/<id>/ai/(可写,跨尝试保留,只增不删),放每次 AI CLI 调用的记录,见"AI CLI 固定调用"
-prompts note 与 translate 拿到 FLORI_PROMPTS_DIR=jobs/<id>/prompts/(只读,执行器每次尝试前重写),放要发的提示词,见"提示词"
+cache   只有 video-fetch、video-transcribe 与 translate 拿到 FLORI_CACHE_DIR=jobs/<id>/cache/<name>/(可写,各用各的;不在步骤目录里,跨尝试与手动重试保留)
+ai      video-transcribe、note 与 translate 拿到 FLORI_AI_LOG_DIR=jobs/<id>/ai/(可写,跨尝试保留,只增不删),放每次 AI CLI 调用的记录,见"AI CLI 固定调用"
+prompts video-transcribe、note 与 translate 拿到 FLORI_PROMPTS_DIR=jobs/<id>/prompts/(只读,执行器每次尝试前重写),放要发的提示词,见"提示词"
 日志   执行器把子进程 stdout/stderr 逐行追加到 jobs/<id>/job.log,每段以 `== <nn>-<name> attempt <n> ==` 开头,只追加不截断;步骤目录里不放日志
 env    env_clear 后只注入 PATH LANG=C.UTF-8 HOME TMPDIR FLORI_STEP FLORI_ATTEMPT,再加下表白名单
 退出码 0 成功,必须有 manifest.json,缺了按 20 处理;10 可重试;20 永久失败;30 凭据失效(处理同 20,UI 标注);其它退出码或信号按可重试处理
@@ -58,12 +58,11 @@ env    env_clear 后只注入 PATH LANG=C.UTF-8 HOME TMPDIR FLORI_STEP FLORI_ATT
 
 | 步骤 | env |
 |---|---|
-| video-fetch | FLORI_STEPS_DIR(运行 `whisper.py t2s`)、FLORI_CACHE_DIR |
-| video-fetch(youtube) | HTTPS_PROXY、HTTP_PROXY = $FLORI_VIDEO_PROXY,未设时 $FLORI_PROXY |
+| video-fetch | FLORI_STEPS_DIR(运行 `t2s.py`)、FLORI_CACHE_DIR |
+| video-fetch(youtube) | HTTPS_PROXY、HTTP_PROXY = $FLORI_VIDEO_PROXY,未设时 $FLORI_PROXY,NO_PROXY/no_proxy=localhost,127.0.0.1,::1 |
 | video-fetch(bilibili) | FLORI_BILI_SESSDATA(服务端有值时才传);不带代理 |
-| video-transcribe | FLORI_WHISPER_MODEL、FLORI_STEPS_DIR |
 | publish | FLORI_VAULT_DIR=$DATA/vault |
-| note、translate | HTTPS_PROXY、HTTP_PROXY = $FLORI_PROXY;CLAUDE_CODE_DISABLE_CLAUDE_MDS=1;DISABLE_AUTOUPDATER=1;DISABLE_UPDATES=1;CLAUDE_CODE_OAUTH_TOKEN(存在时);CODEX_HOME(tool=codex 时);FLORI_AI_LOG_DIR;FLORI_PROMPTS_DIR;translate 另加 FLORI_CACHE_DIR |
+| video-transcribe、note、translate | HTTPS_PROXY、HTTP_PROXY = $FLORI_PROXY,NO_PROXY/no_proxy=localhost,127.0.0.1,::1;CLAUDE_CODE_DISABLE_CLAUDE_MDS=1;DISABLE_AUTOUPDATER=1;DISABLE_UPDATES=1;CLAUDE_CODE_OAUTH_TOKEN(存在时);CODEX_HOME(tool=codex 时);FLORI_AI_LOG_DIR;FLORI_PROMPTS_DIR;video-transcribe 另加 FLORI_CACHE_DIR 与 FLORI_VIDEO_MODEL;translate 另加 FLORI_CACHE_DIR |
 | feed.py(不是步骤,同样 env_clear) | FLORI_VIDEO_PROXY(取值同 video-fetch(youtube) 的代理,只经 yt-dlp `--proxy` 使用,B站请求显式不走代理)、FLORI_BILI_SESSDATA |
 
 ### 步骤表
@@ -71,15 +70,15 @@ env    env_clear 后只注入 PATH LANG=C.UTF-8 HOME TMPDIR FLORI_STEP FLORI_ATT
 | 步骤 | 资源 | 输出 | 超时 | 尝试 |
 |---|---|---|---|---|
 | video-fetch | net | video.mp4(发布后保留在 job 目录)、可选 subtitle.srt(转写用的人工字幕,选轨规则见下)、subtitle_zh.srt(中文人工字幕,作译文)、manual_subtitle_<lang>.srt(原声未知时的人工字幕)与 ai_subtitle_<lang>.srt(B站 AI 字幕),后两种待 video-transcribe 核对语言;meta: title, uploader, duration_ms, published, width, height, fps, vcodec, acodec, tags(字符串数组), filesize_bytes(video.mp4 的字节数),有 subtitle.srt 时另有 subtitle_language;除 filesize_bytes 外取 yt-dlp 所报下载格式的值,逐项校验:宽高 1–65535 的整数,fps 在 (0, 1000],编码只含字母数字与 `._+-` 且不超过 64 字符,`none` 不写,标签去空白与重复,单个不超过 100 字符、合计不超过 500 字符;不合规、拿不到或标签为空时省略该项 | 2h | 3 |
-| video-transcribe | whisper | transcript.json、可选 subtitle_zh.srt;人工字幕优先(subtitle,或与音频语言相同的 manual_subtitle_<lang>),其次与音频语言相同的 B站 AI 字幕,最后 whisper;meta: origin(subtitle\|whisper), language, language_probability,origin 为 subtitle 时另有 subtitle_kind(manual\|ai) | 2h | 2 |
-| video-frames | cpu | assets/frame-<ms>.jpg、sections.json `[{start_ms, frames:[basename], text}]`(30s 一节,去重后每节至多 2 张关键帧,全片不设总数上限)、由它渲染的 transcript.md | 2h | 2 |
+| video-transcribe | ai | transcript.json(按 <=8 分钟窗口由 `agy` 原生读 `video.mp4` 生成语义分节、小标题、多自然段文字与规划配图,下载到的字幕仅作辅助参考)、可选 subtitle_zh.srt;meta: origin(ai\|ai+subtitle), language, model, windows, sections | 2h | 1 |
+| video-frames | cpu | assets/frame-<ms>.jpg(按规划时间点 ±400ms 采样避开纯色转场,pHash+SSIM 去重,1600px 高清导出;全片无规划帧时回退场景扫描每节至多 1 张)、sections.json `[{start_ms, heading, frames:[{file, ms, caption}], text}]`、由它渲染的 transcript.md(`## [MM:SS] 小标题`、`![视觉说明](assets/...)`、自然段) | 2h | 2 |
 | arxiv-fetch | net | page.html、资源原件;meta: arxiv_id(去版本号), version("vN",拿不到时省略), title, authors, abstract, html_source(arxiv\|ar5iv), published(arXiv API 的第一版日期 YYYY-MM-DD)与 primary_category(如 cs.LG),后两项拿不到时省略;categories(API 列出的全部分类,字符串数组,去重,每项至多 64 字符、至多 32 项)、comment(作者备注)与 journal_ref(期刊引用)取自 API,压成一行、去掉控制字符,至多 1000 字符,没有时省略;官方页截断且没有 ar5iv 时退出 10,两处都确定没有 HTML 时退出 20 | 15m | 3 |
 | arxiv-convert | cpu | original.md、figures.json、assets/;公式取 MathML alttext 写成 `$…$`/`$$…$$`,其中未转义的 `$`(`\text{}` 里的公式)依次换成 `\(`、`\)`,公式编号去掉 `$`,公式只在自己的定界符处结束;正文文字里的 `[`、`]`、`!` 一律转义,链接、图片与脚注只由 convert 写出,链接地址百分号编码;figures.json 见下 | 10m | 2 |
 | note | ai | note.md(读原文与全部关键帧或 figures.json 里的全部论文图,只受单次请求的上限约束;中文输出,只有正文,可用 `![描述](assets/<basename>)` 插图);单次调用超时 1800s | 35m | 1 |
-| translate(auto 时排入) | ai | arXiv:translation.md;视频:读 sections.json,非中文写双语 transcript.md,中文写加标点的 transcript.md;每块调用超时 600s | 3h | 1 |
+| translate(auto 时排入) | ai | arXiv:translation.md;视频:读 sections.json,非中文写双语 transcript.md(含小标题与多段原文折叠);中文跳过;每块调用超时 600s | 3h | 1 |
 | publish | local | meta: vault_path(相对 FLORI_VAULT_DIR,含 vault 名), note_file(主笔记文件名), description(同 frontmatter 的 description,抽不到时省略) | 5m | 2 |
 
-全局 Semaphore(2) 限制同时运行的步骤数,whisper 与 ai 各另有 Semaphore(1),local 不占全局名额。
+全局 Semaphore(2) 限制同时运行的步骤数,ai 另有 Semaphore(1),local 不占全局名额。
 
 ### manifest.files 逻辑名
 
@@ -98,12 +97,12 @@ env    env_clear 后只注入 PATH LANG=C.UTF-8 HOME TMPDIR FLORI_STEP FLORI_ATT
 
 - 进 vault 的逻辑名只有 note、transcript、original、translation:note 写成 `<标题>.md`,其余写成 `<逻辑名>.md`;合并后的 assets 放进 `assets/`。其余逻辑名只留在 job 目录。
 - 标题取步骤顺序中第一个非 null 的 manifest.title。video-fetch 的 manifest.title 是转成简体的标题,meta.title 保留平台原标题。
-- transcript.json:`{"language": str|null, "segments": [{"start_ms": int, "end_ms": int, "text": str}]}`。
+- transcript.json:`{"language": str|null, "sections": [{"start_ms": int, "heading": str, "paragraphs": [str], "keyframes": [{"ms": int, "caption": str}]}]}`。
 - figures.json:`[{"label": str, "caption": str, "images": [basename]}]`,按页面顺序,每个最外层的 figure 元素一项(ltx_figure、ltx_table 等,不在跳过的元素里);它没有自己的图注时,里面每个带图注的 figure 也各算一项(LaTeXML 把同一浮动体里并排的几张图写成这样)。label 是图注的编号标签去掉末尾的冒号或句点,如 "Figure 2",没有时为空串;caption 是图注其余的纯文本,公式写成 `$TeX$`,脚注不算,压成一行、去掉控制字符,至多 1000 字符;images 是它里面的图片(含嵌套面板与 object,不含自成一项的 figure 里的)在 assets 里的名字,按页面顺序去重。没有图片的不算,所以纯表格不在其中。
-- sections.json 的 text 是未转义的原文;写进 Markdown 的一方(video-frames 的 transcript.md、translate 的双语版与加标点版)统一用 `pipeline::escape_markdown` 转义。Section 类型、取前序文件(`pipeline::step_file`)与节时间格式(`pipeline::clock`)只在 src/pipeline.rs 定义一次。
-- translate 的 meta 总有 language 与 translated(bool)。language 在视频路径沿用 video-transcribe 的 meta.language(为 unknown 时改用判定值);arXiv 取判定值:zh、ja、ko、en(拉丁字母为主;arXiv 论文几乎都是英文,与视频的 en 保持一致)、other(其它文字)或 unknown。跳过时另有 skipped_reason(chinese、unknown、too_long;chinese 只出现在 arXiv),too_long 时另有 chunks(int)。译出时另有 translation_source:ai(调用 AI)或 subtitle(视频用 video-transcribe 或 video-fetch 的 subtitle_zh);为 ai 时另有 untranslated_blocks(重问后仍不合格、保留原文的段数,int)。中文视频加了标点时 translated 为 false,另有 punctuated(true)、sections(送去加标点的有文字的节数,int)、kept_original(回复用不上、保留原文的节数,含重问后仍不合格的节,int)、corrected(采用的同音替换处数,int)与 reverted(还原的其它改动处数,int)。
+- sections.json 的 text 和 heading 是未转义的原文(段落以 `\n\n` 分隔);写进 Markdown 的一方(video-frames 的 transcript.md、translate 的双语版)统一用 `pipeline::escape_markdown` 转义,alt 文本统一用 `pipeline::clean_alt`。Section、Frame 与节时间格式(`pipeline::clock`)只在 src/pipeline.rs 定义一次。
+- translate 的 meta 总有 language 与 translated(bool)。language 在视频路径沿用 video-transcribe 的 meta.language(为 unknown 时改用判定值);arXiv 取判定值:zh、ja、ko、en(拉丁字母为主;arXiv 论文几乎都是英文,与视频的 en 保持一致)、other(其它文字)或 unknown。跳过时另有 skipped_reason(chinese、unknown、too_long),too_long 时另有 chunks(int)。译出时另有 translation_source:ai(调用 AI)或 subtitle(视频用 video-transcribe 或 video-fetch 的 subtitle_zh);为 ai 时另有 untranslated_blocks(重问后仍不合格、保留原文的段数,int)。
 
-- 简体中文:video-fetch 把留下的每条中文字幕(subtitle.srt 为中文时、subtitle_zh.srt、manual_subtitle_zh.srt、ai_subtitle_zh.srt)与中文标题(有汉字、没有假名和谚文,中点 `・` 不算假名)用 `python3 -I $FLORI_STEPS_DIR/whisper.py t2s <in.json> <out.json>` 转成简体,输入输出都是字符串数组,与 whisper 输出所用的 OpenCC t2s 相同;没有中文时不调用。转写稿、人工译文、job 标题、主笔记文件名与 frontmatter 的 title 因此都是简体。
+- 简体中文:video-fetch 把留下的每条中文字幕(subtitle.srt 为中文时、subtitle_zh.srt、manual_subtitle_zh.srt、ai_subtitle_zh.srt)与中文标题(有汉字、没有假名和谚文,中点 `・` 不算假名)用 `python3 -I $FLORI_STEPS_DIR/t2s.py <in.json> <out.json>` 转成简体,输入输出都是字符串数组;没有中文时不调用。转写稿、人工译文、job 标题、主笔记文件名与 frontmatter 的 title 因此都是简体。
 - video-fetch 的下载:
   - yt-dlp 把视频下到 FLORI_CACHE_DIR,输出模板 `video.%(format_id)s.%(ext)s`,靠它默认的 `.part` 续传;`--ignore-config`,不加 `--no-continue` 或 `--no-part`。超时、取消或失败时缓存原样保留,下次尝试与手动重试从断点接着下;已下完的视频不再下载。
   - 例外是被打断的 remux:`--remux-video` 让 ffmpeg 直接写 `<文件名>.mp4`,写完 yt-dlp 才删原文件 `<文件名>.<ext>`;SIGTERM 下 ffmpeg 会把截断的 mp4 收尾成能播放的短文件,下次 yt-dlp 会当它已下完。所以每次尝试开始先删掉旁边还有同名原文件的 mp4,由 yt-dlp 从原文件重新 remux。合并先写 `.temp.mp4` 再改名,不受影响。
@@ -111,37 +110,28 @@ env    env_clear 后只注入 PATH LANG=C.UTF-8 HOME TMPDIR FLORI_STEP FLORI_ATT
   - 文件名带 format_id:合并下载的分片本来就带 `.f<format_id>`,单一格式却直接写 `<文件名>.part`,文件名不带 format_id 时站点换了格式也会接着上一个格式的残片下。
   - 整步成功时才把视频移成 out_dir 的 video.mp4,并清空缓存目录(含别的格式的残片);字幕仍直接写 out_dir,每次尝试重下。
   - 视频下完后 job.log 记一行大小、用时与平均速度(十进制单位),如 `video-fetch: 31.2 MB in 1384 s (22.5 KB/s)`。续传时速度只算本次下载的字节,写成 `video-fetch: 31.2 MB, 19.2 MB of it in 853 s (22.5 KB/s), the rest from earlier attempts`;此前的字节取尝试开始时缓存里同一格式的文件大小之和。
-- video-fetch 的字幕:取人工字幕与 B站 AI 字幕,不取 YouTube 自动字幕;尽力而为,失败只记日志,由 whisper 转写。
+- video-fetch 的字幕:取人工字幕与 B站 AI 字幕,不取 YouTube 自动字幕;尽力而为,失败只记日志,由 video-transcribe 直接转写。
   - 原声语言取 yt-dlp 的 language 的主子标签(`en-US` 记 en);不是纯小写字母标签时按未知处理。YouTube 的 language 来自音轨或原声自动字幕(yt-dlp 同时把后者列为 `<lang>-orig`),没有别的字段知道更多。yt-dlp 的 B站提取器不给 language,B站总按未知处理。
   - subtitle.srt:只在原声已知时写,只取原声语言的轨,原声为中文时没有中文轨再用英文。同一语言内简体先于繁体,不带地区的标签先于带地区的。
   - subtitle_zh.srt:只在原声确定不是中文时写,取最好的中文轨。
   - manual_subtitle_<lang>.srt:原声未知时,`--sub-langs` 里每种语言取最好的一条人工字幕,不写 subtitle.srt 与 subtitle_zh.srt:中文轨可能是原话,也可能是社区译文。
   - `--sub-langs`:原声是 zh、en 以外的已知语言时为 `<原声>.*,zh.*`(英文轨用不上,而任一语言下载失败会中止整次字幕下载);其余情况为 `zh.*,en.*`。B站另按同样的语言加 `ai-<lang>`,即 `zh.*,en.*,ai-zh,ai-en`。
   - B站 AI 字幕 `ai-<lang>`:只对登录的 SESSDATA 列出,没有 SESSDATA 时照旧只有人工字幕。<lang> 是原声时它是语音识别,否则是机器翻译,B站不标明是哪种。没有 subtitle.srt 时才保留为 ai_subtitle_<lang>.srt(与 manual_subtitle_<lang>.srt 并存),有 subtitle.srt 时删除;从不作 subtitle.srt 或 subtitle_zh.srt。
-- video-transcribe 的来源:有 subtitle 时直接用,subtitle_kind=manual,language_probability 为 1。否则有 manual_subtitle_<lang> 或 ai_subtitle_<lang> 时先用 `whisper.py detect` 判定音频语言(与 whisper 转写时的判定相同,不解码文字):有该语言的人工字幕就原样用它(subtitle_kind=manual),否则有该语言的 AI 字幕就用它(subtitle_kind=ai),language 与 language_probability 取判定值;都没有则 whisper 转写。判定不是中文且有 manual_subtitle_zh 时,把它复制成本步的 subtitle_zh.srt,作人工译文。
-  - whisper 判定为 zh 时,每个窗口都带一句简体、带标点的中文提示(hotwords),输出再经 OpenCC t2s 转成简体;其它语言不带提示,不转换。
-  - 带提示时 whisper 常把整个 30s 窗口出成一段,而 video-frames 按段起点分节,所以 zh 的段在后面紧跟汉字的 `。！？；，,!?;` 处切开,各片按字数比例分时间。切点后是汉字,`push_text` 拼回时不加空格,文字不变。
+- video-transcribe:按 8 分钟(480000ms)窗口切分视频,尾部不足 90s 时并入上一窗口(单窗至多 570s),每窗调用 `agy` 的 `read_file` 读取工作目录下的 `video.mp4` 软链(`FPS: 1`、`MediaResolution: "medium"`、`ContentLayers: ["frames", "audio", "transcript"]`);单窗且原视频 <=95MB 时直读原文件,多窗或 >95MB 时先用 `ffmpeg`(2fps、`<=1280px`、64kbps AAC)切出本窗临时片段以满足 `agy` 单文件 100MB 上限,并在写入 `transcript.json` 前把时间戳加回 `start_ms`,而 `video-frames` 仍从原 `video.mp4` 抽取高清关键帧;若有下载字幕,只把落在本窗内的 cue 作辅助参考(多轨时按 `zh` 优先分轨标名并平分字符预算)。每窗结果按 sha256(指令‖model‖start_ms‖end_ms‖video_size‖参考字幕) 缓存在 FLORI_CACHE_DIR。输出校验失败时带反馈重问 1 次,两次失败退出 10。非中文且 `video-fetch` 未输出 `subtitle_zh` 但留有 `manual_subtitle_zh.srt` 时,复制为本步 `subtitle_zh.srt`。
 - arxiv-fetch:官方 HTML 偶尔返回 200 但内容被截断,必须检查完整闭合;ar5iv 对没有 HTML 的论文返回 200 落地页,必须识别;两者都不可用时退出 20,不回退 PDF。
 - translate:
-  - 判定:去掉公式、代码、URL、时间戳后,汉字/(汉字+字母) ≥ 0.3 且几乎没有假名和谚文 → 中文:arXiv 跳过,视频加标点;可比较的字母不足 200 个 → unknown,跳过。判定函数只在 Rust 里实现一次。
-  - 跳过:判为中文的 arXiv 总是跳过;判为 unknown 或超过 25 块时跳过,但非中文视频有 subtitle_zh 时不跳过,因为不调用 AI。
+  - 判定:去掉公式、代码、URL、时间戳后,汉字/(汉字+字母) ≥ 0.3 且几乎没有假名和谚文 → 中文,跳过;可比较的字母不足 200 个 → unknown,跳过。判定函数只在 Rust 里实现一次。
+  - 跳过:判为中文的 arXiv 与视频(中文视频已在 video-transcribe 精校)总是跳过;判为 unknown 或超过 25 块时跳过,但非中文视频有 subtitle_zh 时不跳过,因为不调用 AI。
   - arXiv:按空行切块,每块约 12k 字符;`$$…$$`、代码、表格、图片行、References 原样保留(文末的脚注定义 `[^n]:` 不算 References,照常翻译);行内公式、代码、URL、引用号(`[12]`,或 arxiv-convert 转义后的 `\[12\]`)与脚注标记 `[^n]` 换成占位符,译完还原;原文里字面的 `⟦` 也作为占位符保护;脚注定义行首的 `[^label]: ` 不送翻译,原样保留;列表项首块不是段落时 arxiv-convert 把标记单独写一行(如 `10.`、`4. -`),下一行缩进到该项内容列时,标记行连同下一行的缩进不送翻译,原样写在该块前且不隔空行;只有列表标记的块原样保留;表格和只含图片的行在最后一个同类行结束,列表里紧跟的下一项不并入;代码围栏按 CommonMark 识别(开围栏的缩进从列表项内容列算起,不设绝对上限;关闭行最多比开围栏深 3 格,同字符、长度不短于开围栏、只含围栏字符);不校验数字。
-  - 非中文视频:按 sections.json 的节翻译,每节写成"关键帧 + 中文 + 折叠的原文"(`> [!quote]- 原文`);没有中文的节只写原文,不折叠。译文与原文每行用 `pipeline::escape_markdown` 转义。
-    - 有 subtitle_zh(video-transcribe 的优先,其次 video-fetch 的;两者不会同时存在)时不调用 AI:每条中文 cue 按起点归入 `start_ms / SECTION_MS * SECTION_MS` 那个 30s 窗口的节(`pipeline::SECTION_MS`,与 video-frames 分节相同)。窗口没有节、或该节没有原文时丢弃这条 cue,第一节之前的 cue 同样丢弃;没有 cue 的节只写原文。
-    - 没有 subtitle_zh 时由 AI 逐块翻译,转写不做占位符(只保护字面 `⟦`)。
-  - 中文视频:不翻译,也不用 subtitle_zh;按节由 AI 加标点并改正同音错字(`prompts/punctuate.md`),模型、CLI、分节协议、缓存、重问与失败分类都与翻译相同。转写原本带标点时同样处理,字幕和 whisper 的标点都不可靠。
-    - 回复要把每个字写回来,所以每块约 6k 字符,是翻译的一半。
-    - 内容单位:去掉标点和空白后,每个字符是一个单位。标点只有 ASCII 的 `, . ; : ? ! " ' ( ) [ ] { }` 与 `，。、；：？！．“”‘’＂＇「」『』（）［］｛｝《》〈〉【】〔〕…⋯—–―·・`;连字符 `-`、`~`、`/`、`%` 等符号都是内容。夹在两个 ASCII 字母或数字之间的 ASCII 标点是数字或词的一部分(3.5、1,000、10:30、Node.js),算内容;数字开头的小数点(.5,不接在另一个 `.` 之后)也算内容;两个 ASCII 字母或数字之间、字母或数字与这种小数点之间的断开(空白或标点)也是一个单位,单词与数字不能合并或拆开。
-    - 逐节对齐:原文与回复的单位序列取最短编辑脚本(Myers)。回复按序带回的原文单位不足原文的一半、或不足回复自身的一半(回复大半是别的内容,如 AI 挪进了别节的文字)时,该节保留原文、计入 kept_original,不重问;这也让对齐所用的内存只随原文长度增长,与回复多长无关。否则结果以原文的单位为准:相同处照抄;回复替换的一段只在两边等长、每对都是汉字、且每对有一个共同的不带声调的拼音时整段采用,计 1 处 corrected;其它改动(增、删、长度不同的替换、数字、ASCII、读音不同)整段还原为原文,计 1 处 reverted。
-    - 读音:《通用规范汉字字典》的现代读音(pinyin-data 的 kTGHZ2013,8105 字,随代码附带),多音字任一现代读音都算,古音和旧读不算("在"不会变成旧读 zāi 的"才");表外的字(繁体字和"〇"等)不替换,也不换进来。声母韵母必须完全相同,不做 c/ch、z/zh、s/sh、n/l 或前后鼻音之类的模糊。下列汉字一换意思就变,读音相同也受限。汉字数字与数量词(零一二两三四五六七八九十百千万亿、壹贰叁肆伍陆柒捌玖拾佰仟、兆廿卅仨俩幺)可以换进来,"卖武当"可以改成"卖五档";原文里的不替换,"十一"不会变成"十亿"。换进来的数字两侧不能紧挨别的数字(汉字数字、阿拉伯数字等),否则那个数的大小会变:"二是"不会变成"二十","十义"不会变成"十亿","就是"也不会整个换成"九十"。"半"、否定词(不没无非未别莫勿否毋甭)与买卖既不替换也不换进来:"一半"与"一板"不互换,"不分红"不会变成"部分红",买卖两字只差声调。
-    - 标点全部取自回复,回复新加的单词断开是还原的改动,其中的标点随之去掉。其余标点:两侧单位在结果里仍相邻的,原位保留;挨着还原段的放到该段末尾,但紧跟在保留单位之后、后面是还原段的留在该段开头;落点会改变数字或词的切分时丢弃;几段标点挪到同一处时,中间已无内容的一对引号或括号去掉,该处有了标点之后,后面几段只补上其中的引号和括号,免得插入的一句话两侧的标点留下"（）"或叠成"。！"。结果去掉标点和空白后与原文相同,只在 corrected 处换成同音字;写出前逐节校验这一点,不成立时该节同样保留原文、计入 kept_original。
-    - 结果把空白压成一个空格。transcript.md 与 video-frames 的版式相同(都用 `video::render_transcript`):每节时间标题、关键帧、用 `pipeline::escape_markdown` 转义的文字,没有原文折叠。
+  - 非中文视频:按 sections.json 的语义节翻译,每节写成"带时间戳小标题 + 配图(带视觉说明) + 中文自然段 + 折叠的原文"(`> [!quote]- 原文`);没有中文的节只写原文,不折叠。译文、小标题与原文每行用 `pipeline::escape_markdown` 转义。
+    - 有 subtitle_zh(video-transcribe 的优先,其次 video-fetch 的;两者不会同时存在)时不调用 AI:每条中文 cue 按起点落入 `[sections[i].start_ms, sections[i+1].start_ms)` 区间归入该节;第一节之前的 cue 与无原文节的 cue 丢弃。
+    - 没有 subtitle_zh 时由 AI 逐块翻译(有小标题的节以 `### <heading>\n\n<text>` 送译,译回拆出小标题),转写不做占位符(只保护字面 `⟦`)。
   - 串行;每块结果按 sha256(prompt‖model‖payload) 缓存,手动重试只补未缓存的块;每段都合格时才缓存。
   - 校验:整块回复必须是 JSON,段数、id 与顺序同输入;每段 text 非空,本段的每个占位符至少出现一次,不含本段没有的占位符。占位符可以重复,如 "from 1.534 to 0.642 $\mu$s" 译成两个数后各带单位,每次都还原成同一原文。
-  - 有任何问题时带反馈再问 1 次。两次回复都整块不合格时退出 10;否则每段用重问回复里合格的文字,没有时用第一次回复里合格的,两次都不合格的段保留原文,占位符还原,与原文一字不差:论文写原文块,视频同没有中文的节只写原文,加标点保留原转写。每个这样的段在 job.log 记一行块号、id 与原因,步骤照常成功。
-  - 超过 25 块不调用 AI:只写 meta.skipped_reason=too_long 与块数,退出 0;笔记与原文照常发布,详情页显示原因。加标点按它自己的块大小计;用 subtitle_zh 翻译的视频不受此限。
+  - 有任何问题时带反馈再问 1 次。两次回复都整块不合格时退出 10;否则每段用重问回复里合格的文字,没有时用第一次回复里合格的,两次都不合格的段保留原文,占位符还原,与原文一字不差:论文写原文块,视频同没有中文的节只写原文。每个这样的段在 job.log 记一行块号、id 与原因,步骤照常成功。
+  - 超过 25 块不调用 AI:只写 meta.skipped_reason=too_long 与块数,退出 0;笔记与原文照常发布,详情页显示原因。用 subtitle_zh 翻译的视频不受此限。
 - note:
-  - 一次调用同时发原文与图,图按序号 [N] 列出,序号即附图顺序。视频按时间顺序发 sections 里的全部关键帧,每张写时间与该节文字前 150 字;笔记每个要点只要有能说明它的画面就配一张。论文按 figures.json 的顺序发每个图的全部图片,每张都写该图的 "label: caption" 前 300 字;只取 arxiv-convert 的 manifest.assets 里有的名字,同一张图只发一次。没有 figures.json(早于它转换的论文)时不发图。
+  - 一次调用同时发原文与图,图按序号 [N] 列出,序号即附图顺序。视频按时间顺序发 sections 里的全部关键帧,每张写时间、视觉说明与该节小标题(无小标题时取文字前 150 字);笔记每个要点只要有能说明它的画面就配一张。论文按 figures.json 的顺序发每个图的全部图片,每张都写该图的 "label: caption" 前 300 字;只取 arxiv-convert 的 manifest.assets 里有的名字,同一张图只发一次。没有 figures.json(早于它转换的论文)时不发图。
   - 图数和总量不设固定上限,只受单次请求的两条上限约束:至多 600 张,超出时视频按时间、论文按位置均匀取;缩图之后所发图片的 base64 合计至多 20 MiB(API 单次请求体上限 32 MB,含正文,留出余量),超出时按序号位置均匀丢图,首尾保留,job.log 记一行。
   - 只发内容确实是 jpeg、png、gif、webp 的图,media_type 按文件头判断,不看扩展名;扩展名是图片但内容不是的文件跳过。
   - SVG(去掉 BOM、XML 声明等处理指令、注释与 doctype 后根元素是 `<svg`;doctype 带内部子集 `[` 的不算)由 ffmpeg 的 librsvg 解码器画成 PNG 只送模型:SVG 经 stdin 送入(`-f svg_pipe -frame_size <字节数> -i pipe:0`,`-protocol_whitelist pipe`),没有文件名,相对引用与外部引用都解析不到;先画成长边上限那么宽,像素超过上限平方的两倍(`-max_pixels`)时改画成那么高,声明的尺寸只决定宽高比,两种都画不出的跳过;画好后按预乘 alpha 铺白底,再按下条的上限检查。超时与环境变量同下条的缩图;失败只在 job.log 记一行,ffmpeg 的报错并入这一行。
@@ -151,9 +141,9 @@ env    env_clear 后只注入 PATH LANG=C.UTF-8 HOME TMPDIR FLORI_STEP FLORI_ATT
 
 ### 提示词
 
-- 五个提示词:note-video、note-arxiv、note-images、translate、punctuate,内置文本是 `prompts/<name>.md`。note 发 note-video 或 note-arxiv,有图时其后接 note-images;translate 发 translate,给中文视频加标点时发 punctuate。
+- 五个提示词:video-transcribe、note-video、note-arxiv、note-images、translate,内置文本是 `prompts/<name>.md`。video-transcribe 发 video-transcribe;note 发 note-video 或 note-arxiv,有图时其后接 note-images;translate 发 translate。
 - 网页可以给每个提示词存一份改写,替换内置文本;也可以给每个领域的每个提示词存一段领域要求。两者都在 SQLite 的 prompts 表,领域删除时它的领域要求一并删除;接口见契约 3。
-- 步骤不读库。note 与 translate 每次尝试开始前,执行器删掉并重写 `jobs/<id>/prompts/`:每个提示词一个 `<name>.md`,有改写时是改写,否则是内置文本;job 的领域对它有要求时另写 `<name>.domain.md`,内容是 `## 领域要求(<领域名>)`、空行、要求原文。手动 retry 因此用 retry 时网页上的文本。
+- 步骤不读库。video-transcribe、note 与 translate 每次尝试开始前,执行器删掉并重写 `jobs/<id>/prompts/`:每个提示词一个 `<name>.md`,有改写时是改写,否则是内置文本;job 的领域对它有要求时另写 `<name>.domain.md`,内容是 `## 领域要求(<领域名>)`、空行、要求原文。手动 retry 因此用 retry 时网页上的文本。
 - 步骤从 FLORI_PROMPTS_DIR 读,没有这个变量或文件时用内置文本,没有领域要求(测试与 `just step`)。
 - 拼接:各段去掉开头的空行和末尾的空白,以一个空行相连,末尾一个换行,之后才是代码追加的输入标记与输入(translate 重问时输入标记前另有反馈段)。段的顺序:提示词本身;note 有图时接 note-images 与 note-images 的领域要求;最后是该提示词自己的领域要求。内置文本拼出的结果与提示词可编辑之前逐字节相同。
 - translate 缓存键里的 prompt 是拼好的指令,改写或领域要求一变就不再命中旧缓存。AI 调用记录的 prompt.md 照旧是发出的原文。
@@ -174,7 +164,8 @@ claude -p --model <必填> --tools "" --input-format stream-json --output-format
   - 调用后补全 call.json:finished、duration_ms、timed_out、exit_code、signal、outcome(ok|failed)、error_class(auth|retry|permanent)与 error。stdout 原样写成 out.json(非空且每个非空行都是 JSON 时)或 out.txt,stderr 末尾 16 KiB 写成 err.txt。不论回复之后能否通过校验都写;translate 带反馈的重问是另一次调用。
   - 记录不含环境变量,所以没有令牌和代理口令。写失败只在 job.log 记一行,不影响步骤。model 为空、图片被拒的调用不启动 CLI,也不写;CLI 启动失败(如不在 PATH)时照常写,exit_code 为 null,out.txt 为空;被 SIGTERM 中止的调用只留调用前的两个文件。
   - translate 缓存命中的块不调用、不写记录,只在 job.log 记一行。加标点对采用的每处同音替换和还原的每处改动各记一行 `punctuate [MM:SS] corrected|reverted "原文" -> "回复"`,回复用不上、保留原文的节记 `kept as transcribed`;这是从 AI 回复里取用了什么的记录。
-- codex:`--ask-for-approval never exec --strict-config --ignore-user-config --ignore-rules --skip-git-repo-check --sandbox read-only --ephemeral --color never --json [--image <file>]… --model M -c history.persistence="none" -c web_search="disabled" -C <空目录> --output-last-message <file> -`。`--image` 每张图一次,放在 `--model` 之前,因为它会吞掉后面的多个值。
+- codex:`--ask-for-approval never exec --ignore-user-config --ignore-rules --skip-git-repo-check --sandbox read-only --ephemeral --color never --json [--image <file>]… --model M -c history.persistence="none" -c web_search="disabled" -C <空目录> --output-last-message <file> -`。`--image` 每张图一次,放在 `--model` 之前,因为它会吞掉后面的多个值。省略 `--strict-config` 以兼容宿主机新版 `config.toml`。
+- agy:`--no-server --sandbox --dangerously-skip-permissions --disable-slash-commands --settings {"showHeadlessSessions":false} --model M --input-format stream-json --output-format stream-json`。stdin 是单行 NDJSON `{"event":"user","message":{"content": <text>}}`;视频或图片以软链(失败则复制)放入本次调用的临时 `cwd/`(`video.mp4` 或 `img-N.<ext>`)。成功判据:stdout 里 `event=result` 的事件 `result.status=="SUCCESS"`、`response` 非空且退出码 0。
 
 ## 契约 2:vault 布局与 frontmatter
 
@@ -199,7 +190,7 @@ $DATA/vault/<FLORI_VAULT_NAME>/<domain>/<collection | unsorted>/<YYYY-MM-DD>-<bi
 | description | 笔记"一句话总结"一节的纯文本,单行;没有这一节或为空时不写 |
 | source_url | 原始链接 |
 | platform、source_id | bilibili/youtube/arxiv 与平台 ID |
-| uploader、published、duration_min、transcript | 视频:video-fetch 的 uploader、published(YYYY-MM-DD)与 duration_ms 四舍五入的整分钟数(不足半分钟记 1);transcript 是 video-transcribe 的来源,manual(人工字幕)、ai(B站 AI 字幕)或 whisper |
+| uploader、published、duration_min、transcript | 视频:video-fetch 的 uploader、published(YYYY-MM-DD)与 duration_ms 四舍五入的整分钟数(不足半分钟记 1);transcript 是 video-transcribe 的来源,ai、ai+subtitle(旧任务含 whisper、manual、ai) |
 | authors、published、arxiv_version、arxiv_category | arXiv:arxiv-fetch 的 authors(数组)、published、version 与 primary_category |
 | domain、collection | 领域与集合的名字原样(规则见契约 3);无集合为 "" |
 | created | ISO 时间 +08:00 |
@@ -225,10 +216,10 @@ $DATA/vault/<FLORI_VAULT_NAME>/<domain>/<collection | unsorted>/<YYYY-MM-DD>-<bi
 | GET/POST /api/collections,DELETE /api/collections/{id} | 同上,属于某个领域,同一领域内忽略大小写不重名;`unsorted` 保留给无集合的 job,忽略大小写不能用作集合名(400 invalid_name);领域不存在 404;有 job 时删除 409 |
 | PUT /api/collections/{id}/feed | {url\|null};解析为 6 种 kind 之一并规范化后存 feed_url;解析不了 400 invalid_url;null 解绑 |
 | GET /api/collections/{id}/feed?limit=30 | 同步调用 feed.py(limit 1–100,超时 60s),每条附 job:{id,status}\|null;未绑定 400 invalid_request;已有刷新在跑或上次刷新开始不到 10s(失败或中途断开的刷新同样计时)409;上游失败 502 upstream,message 取 feed.py stderr 最后一行 |
-| POST /api/collections/{id}/feed/jobs | {items:[{platform,source_id}], translate?};每批 1–20 条,超出 400 invalid_request;服务端校验 ID 并自己拼 URL;一个事务内插入;返回 {created, skipped},每项带 job |
-| POST /api/jobs | {url, domain_id, collection_id?, translate?};识别不了 400 invalid_url;领域或集合不存在 404;重复 409 conflict 并带已有任务的整数 id;成功 201 |
-| GET /api/jobs?limit= | 按 id 倒序,默认 200 条;筛选在前端做。每项的 id 是整数主键,用于所有 /api/jobs/{id} 端点;job_key 是契约 2 的字符串 id(frontmatter 的 job_id),由 platform、source_id、created 现算,不建列,没有端点接受它。author(视频的 uploader,论文的 authors 用 ", " 连接)、published(YYYY-MM-DD)、duration_ms(视频)、description(publish 的 meta.description)在 publish 成功时由服务端从 video-fetch 或 arxiv-fetch 与 publish 的 manifest.meta 写进 jobs 的同名列,只供列表与筛选;此前、来源没给或早于这些列发布的任务为 null,不回填。punctuates 表示 translate 给中文转写加标点而不翻译,页面把这一步叫"加标点":translate 成功后看它的 meta.punctuated,此前看 video-transcribe 的 meta.language 是否为 zh;没有 translate 步骤时为 false。GET /api/jobs/{id} 的 job 总是算它;列表只为 current_step 是 translate 的任务算,其余为 false |
-| GET /api/jobs/{id} | job、steps、files、assets、preview_base、vault_path、obsidian_uri、job_url、ai(job.json 的 ai,读不到时为 null);files 是各步 manifest.files 按 publish 规则合并的结果;每步带 meta(成功步骤的 manifest.meta 原样,其余为空对象)与 files(本步自己的 manifest.files,不受后续步骤覆盖,路径相对 job 目录),以及 manifest 的 skipped_reason,translate 给中文视频加了标点时另有 punctuation{sections, kept_original, corrected, reverted}(早于同音纠错的任务后两项为 0);每步另带 ai_calls[{name, attempt, index, files}],即 ai/ 里本步各次尝试的调用记录,按尝试与序号排序,files 是 job 内相对路径,按 prompt.md、call.json、out.json\|out.txt、err.txt 排列,失败的步骤也列出;记录里是不可信的转写与模型文字,前端只按纯文本显示,经 files 端点按需读取;obsidian_uri 由 publish 的 vault_path 去掉开头的 vault 名、拼上 note_file 得到 |
+| POST /api/collections/{id}/feed/jobs | {items:[{platform,source_id}], translate?, ai_tool?};每批 1–20 条,超出 400 invalid_request;服务端校验 ID 并自己拼 URL;一个事务内插入;返回 {created, skipped},每项带 job |
+| POST /api/jobs | {url, domain_id, collection_id?, translate?, ai_tool?};识别不了 400 invalid_url;领域或集合不存在 404;重复 409 conflict 并带已有任务的整数 id;成功 201 |
+| GET /api/jobs?limit= | 按 id 倒序,默认 200 条;筛选在前端做。每项的 id 是整数主键,用于所有 /api/jobs/{id} 端点;job_key 是契约 2 的字符串 id(frontmatter 的 job_id),由 platform、source_id、created 现算,不建列,没有端点接受它。author(视频的 uploader,论文的 authors 用 ", " 连接)、published(YYYY-MM-DD)、duration_ms(视频)、description(publish 的 meta.description)在 publish 成功时由服务端从 video-fetch 或 arxiv-fetch 与 publish 的 manifest.meta 写进 jobs 的同名列,只供列表与筛选;此前、来源没给或早于这些列发布的任务为 null,不回填 |
+| GET /api/jobs/{id} | job、steps、files、assets、preview_base、vault_path、obsidian_uri、job_url、ai(job.json 的 ai,读不到时为 null);files 是各步 manifest.files 按 publish 规则合并的结果;每步带 meta(成功步骤的 manifest.meta 原样,其余为空对象)与 files(本步自己的 manifest.files,不受后续步骤覆盖,路径相对 job 目录),以及 manifest 的 skipped_reason;每步另带 ai_calls[{name, attempt, index, files}],即 ai/ 里本步各次尝试的调用记录,按尝试与序号排序,files 是 job 内相对路径,按 prompt.md、call.json、out.json\|out.txt、err.txt 排列,失败的步骤也列出;记录里是不可信的转写与模型文字,前端只按纯文本显示,经 files 端点按需读取;obsidian_uri 由 publish 的 vault_path 去掉开头的 vault 名、拼上 note_file 得到 |
 | GET /api/jobs/{id}/logs?offset= | 返回 job.log 从 offset 起的完整行(每次最多约 256KiB;单行超过上限时按字符边界切开)与 next_offset;offset 超出文件末尾 400 invalid_request;前端每 1.5s 轮询 |
 | POST /api/jobs/{id}/retry、/cancel | retry 只对 failed 与 canceled,从失败或取消的那一步继续;cancel 对 queued 与 running,杀进程组;其它状态 409 |
 | GET /api/jobs/{id}/files/{*path} | canonicalize 后必须在 job 目录内,否则 404;支持 HTTP Range;Content-Type 按扩展名取,文本类型(text/*、application/json)加 `; charset=utf-8`,`.srt` 按 `text/plain; charset=utf-8`,其余原样;所有响应只带一个 `Content-Security-Policy: sandbox allow-same-origin; frame-ancestors 'none'` 与 `X-Content-Type-Options: nosniff`:外部 HTML 不能运行脚本或提交表单,它引用的图片仍按同源加载 |

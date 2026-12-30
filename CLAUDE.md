@@ -8,7 +8,7 @@
 
 定位、对象、不做清单及其重新考虑的条件、加功能的准入判据只在 [docs/scope.md](docs/scope.md)。扩大范围先问用户。
 
-外网访问只经 ECS 原样转发 TCP,TLS 在 NAS 的 Caddy 终止;ECS 未备案,带域名的连接会被重置,所以一律按 IP 访问:WebDAV 走 :8790,网页走 :8792。
+外网与局域网 HTTPS 统一由 NAS 的 `nas-gateway`(`:28443`,AliDNS `DNS-01` 证书 + 路由器 Split-DNS)终止并反代到 `flori`(`:8780`)与 `flori-dav`(`:8790`,纯内网 HTTP WebDAV),无需 `80`/`443` 或公网 IP 证书。
 
 使用门:每周投递至少 3 次;连续 2 周未达标,冻结新功能只修 bug。
 
@@ -21,7 +21,7 @@
 - SQLite 是任务侧唯一的结构化真相,SQLx 运行时查询,迁移只向前;表与列的准入见 [docs/scope.md](docs/scope.md)。
 - vault 只追加:发布后服务端不再改或删已发布内容。
 - NAS 常驻容器只有 flori、flori-dav。新增常驻容器或跨容器协议先问用户。
-- 配置只走环境变量。提示词的内置文本随代码,网页上的改写与领域要求存 SQLite,步骤不读库(契约 1"提示词")。密钥只在 `.local/secrets.env`,按名注入各服务;flori 容器拿不到 AK 和 WebDAV 口令。
+- 配置只走环境变量。提示词的内置文本随代码,网页上的改写与领域要求存 SQLite,步骤不读库(契约 1"提示词")。密钥只在 `.local/secrets.env`,按名注入各服务;`flori` 与 `flori-dav` 都拿不到 AK,`flori` 拿不到 WebDAV 口令。
 
 ## 工作方式
 

@@ -19,22 +19,22 @@ pub const DOMAIN_CHARS: usize = 4_000;
 
 pub fn builtin(name: PromptName) -> &'static str {
     match name {
+        PromptName::VideoTranscribe => include_str!("../prompts/video-transcribe.md"),
         PromptName::NoteVideo => include_str!("../prompts/note-video.md"),
         PromptName::NoteArxiv => include_str!("../prompts/note-arxiv.md"),
         PromptName::NoteImages => include_str!("../prompts/note-images.md"),
         PromptName::Translate => include_str!("../prompts/translate.md"),
-        PromptName::Punctuate => include_str!("../prompts/punctuate.md"),
     }
 }
 
 /// What pages call the prompt.
 pub fn label(name: PromptName) -> &'static str {
     match name {
+        PromptName::VideoTranscribe => "视频转写",
         PromptName::NoteVideo => "视频笔记",
         PromptName::NoteArxiv => "论文笔记",
         PromptName::NoteImages => "笔记配图",
         PromptName::Translate => "翻译",
-        PromptName::Punctuate => "加标点",
     }
 }
 

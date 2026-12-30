@@ -31,14 +31,18 @@ export const feedKindText: Record<Schemas["FeedKind"], string> = {
   yt_channel: "YouTube 频道", yt_playlist: "YouTube 播放列表",
 };
 
-// translate on a Chinese video adds punctuation instead of translating; job.punctuates says so.
-export function stepLabel(step: Schemas["StepName"], punctuates: boolean): string {
-  return step === "translate" && punctuates ? "加标点" : stepText[step];
+export const aiToolText: Record<Schemas["AiTool"], string> = {
+  agy: "agy", codex: "codex", claude: "claude",
+};
+export const aiToolList: Schemas["AiTool"][] = ["agy", "codex", "claude"];
+
+export function stepLabel(step: Schemas["StepName"]): string {
+  return stepText[step];
 }
 
 // A Latin step name such as "AI 笔记" gets a space after the Chinese words before it.
-export function failedAt(step: Schemas["StepName"], punctuates: boolean): string {
-  const name = stepLabel(step, punctuates);
+export function failedAt(step: Schemas["StepName"]): string {
+  const name = stepLabel(step);
   return /^[A-Za-z0-9]/.test(name) ? `失败于 ${name}` : `失败于${name}`;
 }
 

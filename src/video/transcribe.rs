@@ -1,134 +1,168 @@
-//! video-transcribe: a subtitle normalized into transcript.json, or whisper on the audio.
+//! video-transcribe: reads video.mp4 natively via `agy` in <= 8-minute windows (with optional
+//! downloaded subtitles as reference) and writes semantic transcript.json with headings,
+//! multi-paragraph prose, and planned high-information keyframes.
 
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
     fs,
     path::{Path, PathBuf},
+    process::Stdio,
+    sync::atomic::{AtomicU32, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
 use super::{
-    Segment, Transcript, env_value,
+    PlannedFrame, Segment, Transcript, TranscriptSection,
     fetch::{AI_SUBTITLE, MANUAL_SUBTITLE, SUBTITLE_ZH_FILE},
-    push_text, run_checked,
+    push_text,
 };
-use crate::pipeline::{
-    Manifest, MetaValue, StepFailure, StepName, StepResult, prior_step, read_json, step_file,
-    write_json, write_manifest,
+use crate::{
+    ai::{self, Env, INPUT_MARKER},
+    pipeline::{
+        self, Manifest, MetaValue, PromptName, StepFailure, StepName, StepResult, clock,
+        prior_step, step_file, write_json, write_manifest,
+    },
+    prompts::Prompt,
 };
 
 pub(super) const TRANSCRIPT_JSON: &str = "transcript.json";
+const DEFAULT_VIDEO_MODEL: &str = "gemini-helium-high";
+/// 8-minute window: at 1 FPS this is 480 frames, safely under agy's 600-frame window cap.
+const WINDOW_MS: u64 = 480_000;
+/// A trailing sliver shorter than 90s merges into the previous window (max 570s < 600 frames).
+const MERGE_TAIL_MS: u64 = 90_000;
+const WINDOW_TIMEOUT: Duration = Duration::from_secs(900);
+const MAX_KEYFRAMES_PER_SECTION: usize = 3;
+const VALID_LANGS: &[&str] = &["zh", "en", "ja", "ko", "other"];
+const FEEDBACK_MARKER: &str = "---FLORI-FEEDBACK---";
+/// Small tolerance for model-reported start_ms around window boundaries.
+const BOUNDARY_DRIFT_MS: u64 = 5_000;
+/// Reference subtitle characters sent per window.
+const MAX_REF_CHARS: usize = 16_000;
+/// `agy` read_file refuses files larger than 100 MB; keep headroom under that cap.
+const MAX_DIRECT_VIDEO_BYTES: u64 = 95_000_000;
 
-/// `whisper.py transcribe` output: transcript.json plus the language detection confidence.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct WhisperOutput {
+pub(super) struct WindowOutput {
     pub(super) language: String,
-    pub(super) language_probability: f64,
-    pub(super) segments: Vec<Segment>,
-}
-
-/// `whisper.py detect` output: the spoken language without decoding any text.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Detected {
-    language: String,
-    language_probability: f64,
-}
-
-/// What video-transcribe runs. Tests point the tools at fakes.
-pub(super) struct TranscribeEnv {
-    pub(super) ffmpeg: OsString,
-    pub(super) python: OsString,
-    pub(super) steps_dir: Option<String>,
-}
-
-impl TranscribeEnv {
-    fn inherited() -> TranscribeEnv {
-        TranscribeEnv {
-            ffmpeg: "ffmpeg".into(),
-            python: "python3".into(),
-            steps_dir: env_value("FLORI_STEPS_DIR"),
-        }
-    }
-}
-
-/// The transcript and where it came from, for meta.origin and meta.subtitle_kind.
-struct Chosen {
-    transcript: Transcript,
-    origin: &'static str,
-    subtitle_kind: Option<&'static str>,
-    probability: f64,
-    /// A Chinese manual track of a video the audio shows is not Chinese: its human translation.
-    translation: Option<PathBuf>,
+    pub(super) sections: Vec<TranscriptSection>,
 }
 
 pub async fn transcribe(job_dir: &Path, out_dir: &Path) -> StepResult {
-    transcribe_with(job_dir, out_dir, &TranscribeEnv::inherited()).await
+    ai::until_terminated(transcribe_with(job_dir, out_dir, &ai::inherited())).await
 }
 
-pub(super) async fn transcribe_with(
-    job_dir: &Path,
-    out_dir: &Path,
-    env: &TranscribeEnv,
-) -> StepResult {
+pub(crate) async fn transcribe_with(job_dir: &Path, out_dir: &Path, env: &Env) -> StepResult {
+    let job = pipeline::read_job(job_dir)?;
     let (fetch_dir, fetched) = prior_step(job_dir, StepName::VideoFetch)?;
-    let chosen = match fetched.files.get("subtitle") {
-        Some(subtitle) => {
-            let language = match fetched.meta.get("subtitle_language") {
-                Some(MetaValue::Text(lang)) => Some(lang.clone()),
-                _ => None,
-            };
-            Chosen {
-                transcript: Transcript {
-                    language,
-                    segments: read_subtitle(&fetch_dir.join(subtitle))?,
-                },
-                origin: "subtitle",
-                subtitle_kind: Some("manual"),
-                probability: 1.0,
-                translation: None,
-            }
-        }
-        None => {
-            let tracks = |prefix: &str| -> BTreeMap<String, PathBuf> {
-                let languages = fetched.files.iter().filter_map(|(name, file)| {
-                    Some((name.strip_prefix(prefix)?.to_owned(), fetch_dir.join(file)))
-                });
-                languages.collect()
-            };
-            let candidates = Candidates {
-                manual: tracks(MANUAL_SUBTITLE),
-                ai: tracks(AI_SUBTITLE),
-            };
-            let video = step_file(job_dir, StepName::VideoFetch, "video")?;
-            from_audio(&video, &candidates, out_dir, env).await?
-        }
+    let video = step_file(job_dir, StepName::VideoFetch, "video")?;
+    let title = fetched
+        .title
+        .clone()
+        .unwrap_or_else(|| job.source.id.clone());
+    let duration_ms = match fetched.meta.get("duration_ms") {
+        Some(MetaValue::Int(ms)) if *ms > 0 => *ms as u64,
+        _ => probe_duration_ms(&video).await.unwrap_or(0),
     };
-    write_json(&out_dir.join(TRANSCRIPT_JSON), &chosen.transcript)?;
+    let ref_tracks = collect_ref_subtitles(&fetch_dir, &fetched);
+    let has_ref_subs = !ref_tracks.is_empty();
+    let ref_cues: Vec<(String, Vec<Segment>)> = ref_tracks
+        .into_iter()
+        .map(|(lang, path)| {
+            let cues = fs::read_to_string(path)
+                .map(|text| parse_srt(&text))
+                .unwrap_or_default();
+            (lang, cues)
+        })
+        .collect();
+    let video_size = fs::metadata(&video).map_or(0, |m| m.len());
+    let model =
+        env_value_in(env, "FLORI_VIDEO_MODEL").unwrap_or_else(|| DEFAULT_VIDEO_MODEL.to_owned());
+    let instructions = Prompt::load(env, PromptName::VideoTranscribe)?.instructions();
+    let cache_dir = env_value_in(env, "FLORI_CACHE_DIR").map(PathBuf::from);
+    if let Some(dir) = &cache_dir {
+        fs::create_dir_all(dir)?;
+    }
+
+    let windows = plan_windows(duration_ms);
+    let slice_clips = windows.len() > 1 || video_size > MAX_DIRECT_VIDEO_BYTES;
+    let mut all_sections: Vec<TranscriptSection> = Vec::new();
+    let mut lang_chars: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, &(start_ms, end_ms)) in windows.iter().enumerate() {
+        let label = format!(
+            "window {}/{} [{}-{}]",
+            idx + 1,
+            windows.len(),
+            clock(start_ms),
+            clock(end_ms)
+        );
+        let offset_ms = if slice_clips { start_ms } else { 0 };
+        let ref_text = window_ref_text(&ref_cues, start_ms, end_ms, offset_ms);
+        let output = transcribe_window(
+            env,
+            &model,
+            &instructions,
+            &title,
+            &video,
+            video_size,
+            start_ms,
+            end_ms,
+            duration_ms,
+            slice_clips,
+            &ref_text,
+            cache_dir.as_deref(),
+            &label,
+        )
+        .await?;
+        let chars: usize = output
+            .sections
+            .iter()
+            .flat_map(|s| s.paragraphs.iter())
+            .map(|p| p.chars().count())
+            .sum();
+        *lang_chars.entry(output.language).or_insert(0) += chars;
+        all_sections.extend(output.sections);
+    }
+
+    let language = lang_chars
+        .into_iter()
+        .max_by_key(|(_, count)| *count)
+        .map(|(lang, _)| lang)
+        .unwrap_or_else(|| "unknown".to_owned());
+    // Ensure global non-decreasing order across window joins.
+    all_sections.sort_by_key(|s| s.start_ms);
+
+    let transcript = Transcript {
+        language: Some(language.clone()),
+        sections: all_sections,
+    };
+    write_json(&out_dir.join(TRANSCRIPT_JSON), &transcript)?;
     let mut files = BTreeMap::from([("transcript_json".into(), TRANSCRIPT_JSON.into())]);
-    if let Some(translation) = &chosen.translation {
-        fs::copy(translation, out_dir.join(SUBTITLE_ZH_FILE))?;
+    // If yt-dlp did not know the spoken language and saved manual_subtitle_zh.srt, keep it as a
+    // human Chinese translation when the video itself turned out not to be Chinese.
+    if language != "zh"
+        && !fetched.files.contains_key("subtitle_zh")
+        && let Some(zh_rel) = fetched.files.get(&format!("{MANUAL_SUBTITLE}zh"))
+    {
+        fs::copy(fetch_dir.join(zh_rel), out_dir.join(SUBTITLE_ZH_FILE))?;
         files.insert("subtitle_zh".into(), SUBTITLE_ZH_FILE.into());
     }
-    let language = chosen
-        .transcript
-        .language
-        .unwrap_or_else(|| "unknown".into());
-    let mut meta = BTreeMap::from([
-        ("origin".into(), MetaValue::Text(chosen.origin.into())),
+    let origin = if has_ref_subs { "ai+subtitle" } else { "ai" };
+    let meta = BTreeMap::from([
+        ("origin".into(), MetaValue::Text(origin.into())),
         ("language".into(), MetaValue::Text(language)),
+        ("model".into(), MetaValue::Text(model)),
+        ("windows".into(), MetaValue::Int(windows.len() as i64)),
         (
-            "language_probability".into(),
-            MetaValue::Float(chosen.probability),
+            "sections".into(),
+            MetaValue::Int(transcript.sections.len() as i64),
         ),
     ]);
-    if let Some(kind) = chosen.subtitle_kind {
-        meta.insert("subtitle_kind".into(), MetaValue::Text(kind.into()));
-    }
     let manifest = Manifest {
         title: None,
         files,
@@ -139,105 +173,411 @@ pub(super) async fn transcribe_with(
     Ok(())
 }
 
-/// Subtitle tracks video-fetch kept for the audio to decide between, by language.
-struct Candidates {
-    /// Manual tracks of a video whose spoken language yt-dlp did not report.
-    manual: BTreeMap<String, PathBuf>,
-    /// Bilibili AI tracks.
-    ai: BTreeMap<String, PathBuf>,
-}
-
-/// 16 kHz mono WAV through ffmpeg, then the subtitle track in the language whisper detects in
-/// it, a manual one before a Bilibili AI one, or else whisper's own transcription. A track in
-/// any other language is a translation of the speech; a Chinese manual one is kept as the human
-/// translation when the audio is not Chinese. The scratch files live in out_dir so a failed
-/// attempt is cleaned up with it.
-async fn from_audio(
-    video: &Path,
-    candidates: &Candidates,
-    out_dir: &Path,
-    env: &TranscribeEnv,
-) -> Result<Chosen, StepFailure> {
-    let audio = out_dir.join("audio.wav");
-    let mut ffmpeg = Command::new(&env.ffmpeg);
-    ffmpeg
-        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"])
-        .arg(video)
-        .args(["-vn", "-sn", "-dn", "-ac", "1", "-ar", "16000"])
-        .args(["-c:a", "pcm_s16le", "-y"])
-        .arg(&audio);
-    run_checked(ffmpeg, "ffmpeg").await?;
-    let mut translation = None;
-    if !candidates.manual.is_empty() || !candidates.ai.is_empty() {
-        let detected: Detected = run_whisper(env, "detect", &audio, out_dir).await?;
-        let (language, p) = (detected.language, detected.language_probability);
-        if language != "zh" {
-            translation = candidates.manual.get("zh").cloned();
-        }
-        let manual = candidates.manual.get(&language).map(|f| (f, "manual"));
-        if let Some((file, kind)) = manual.or(candidates.ai.get(&language).map(|f| (f, "ai"))) {
-            eprintln!("video-transcribe: audio is {language} p={p:.2}, using the {kind} subtitle");
-            let segments = read_subtitle(file)?;
-            fs::remove_file(&audio)?;
-            return Ok(Chosen {
-                transcript: Transcript {
-                    language: Some(language),
-                    segments,
-                },
-                origin: "subtitle",
-                subtitle_kind: Some(kind),
-                probability: p,
-                translation,
-            });
-        }
-        eprintln!("video-transcribe: audio is {language} p={p:.2}, no subtitle in it");
+/// Splits `[0, duration_ms)` into windows of at most `WINDOW_MS`; merges a short tail (< 90s)
+/// into the preceding window so the last call is never a tiny fragment.
+pub(super) fn plan_windows(duration_ms: u64) -> Vec<(u64, u64)> {
+    if duration_ms == 0 {
+        return vec![(0, WINDOW_MS)];
     }
-    let whisper: WhisperOutput = run_whisper(env, "transcribe", &audio, out_dir).await?;
-    fs::remove_file(&audio)?;
-    Ok(Chosen {
-        transcript: Transcript {
-            language: Some(whisper.language),
-            segments: whisper.segments,
-        },
-        origin: "whisper",
-        subtitle_kind: None,
-        probability: whisper.language_probability,
-        translation,
-    })
+    let mut windows = Vec::new();
+    let mut start = 0;
+    while start < duration_ms {
+        let mut end = (start + WINDOW_MS).min(duration_ms);
+        let remaining = duration_ms - end;
+        if remaining > 0 && remaining < MERGE_TAIL_MS {
+            end = duration_ms;
+        }
+        windows.push((start, end));
+        start = end;
+    }
+    windows
 }
 
-/// `python3 -I $FLORI_STEPS_DIR/whisper.py <mode> <wav> <json>` and its parsed output.
-async fn run_whisper<T: DeserializeOwned>(
-    env: &TranscribeEnv,
-    mode: &str,
-    audio: &Path,
-    out_dir: &Path,
-) -> Result<T, StepFailure> {
-    let steps = env
-        .steps_dir
-        .as_deref()
-        .ok_or_else(|| StepFailure::permanent("FLORI_STEPS_DIR is not set"))?;
-    let raw = out_dir.join("whisper.json");
-    let mut python = Command::new(&env.python);
-    python
-        .arg("-I")
-        .arg(Path::new(steps).join("whisper.py"))
-        .arg(mode)
-        .arg(audio)
-        .arg(&raw);
-    run_checked(python, "whisper.py").await?;
-    let output = read_json(&raw)?;
-    fs::remove_file(&raw)?;
+pub(super) fn collect_ref_subtitles(
+    fetch_dir: &Path,
+    fetched: &Manifest,
+) -> Vec<(String, PathBuf)> {
+    if let Some(sub) = fetched.files.get("subtitle") {
+        let lang = match fetched.meta.get("subtitle_language") {
+            Some(MetaValue::Text(l)) => l.clone(),
+            _ => "original".into(),
+        };
+        return vec![(lang, fetch_dir.join(sub))];
+    }
+    let collect = |prefix: &str| -> Vec<(String, PathBuf)> {
+        let mut tracks: Vec<(String, PathBuf)> = fetched
+            .files
+            .iter()
+            .filter_map(|(name, rel)| {
+                name.strip_prefix(prefix)
+                    .map(|lang| (lang.to_owned(), fetch_dir.join(rel)))
+            })
+            .collect();
+        tracks.sort_by(|a, b| (a.0 != "zh", &a.0).cmp(&(b.0 != "zh", &b.0)));
+        tracks
+    };
+    let manual = collect(MANUAL_SUBTITLE);
+    if !manual.is_empty() {
+        return manual;
+    }
+    collect(AI_SUBTITLE)
+}
+
+pub(super) fn window_ref_text(
+    tracks: &[(String, Vec<Segment>)],
+    start_ms: u64,
+    end_ms: u64,
+    offset_ms: u64,
+) -> String {
+    let per_track = MAX_REF_CHARS / tracks.len().max(1);
+    let label_tracks = tracks.len() > 1;
+    let mut blocks = Vec::new();
+    for (lang, cues) in tracks {
+        let mut lines = Vec::new();
+        let mut chars = 0;
+        for cue in cues {
+            if cue.start_ms < start_ms || cue.start_ms >= end_ms {
+                continue;
+            }
+            let line = format!(
+                "[{}] {}",
+                clock(cue.start_ms.saturating_sub(offset_ms)),
+                cue.text.trim()
+            );
+            chars += line.chars().count() + 1;
+            if chars > per_track {
+                break;
+            }
+            lines.push(line);
+        }
+        if !lines.is_empty() {
+            if label_tracks {
+                blocks.push(format!("--- 字幕轨 ({lang}) ---\n{}", lines.join("\n")));
+            } else {
+                blocks.push(lines.join("\n"));
+            }
+        }
+    }
+    blocks.join("\n\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn transcribe_window(
+    env: &Env,
+    model: &str,
+    instructions: &str,
+    title: &str,
+    video: &Path,
+    video_size: u64,
+    start_ms: u64,
+    end_ms: u64,
+    duration_ms: u64,
+    slice_clips: bool,
+    ref_text: &str,
+    cache_dir: Option<&Path>,
+    label: &str,
+) -> Result<WindowOutput, StepFailure> {
+    let clip_dur_ms = end_ms.saturating_sub(start_ms);
+    let ref_block = if ref_text.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n参考字幕(仅供辅助定位和校对,以原声与画面为准):\n{ref_text}")
+    };
+    let payload = if slice_clips {
+        format!(
+            "视频标题: {title}\n文件: video.mp4\nStartTime: 0\nEndTime: {clip_dur_ms}\n片段时长: 00:00 - {} (对应全片 {} - {}){ref_block}",
+            clock(clip_dur_ms),
+            clock(start_ms),
+            clock(end_ms)
+        )
+    } else {
+        format!(
+            "视频标题: {title}\n文件: video.mp4\nStartTime: {start_ms}\nEndTime: {end_ms}\n时间窗: {} - {}{ref_block}",
+            clock(start_ms),
+            clock(end_ms)
+        )
+    };
+    let cache_path = cache_dir.map(|dir| {
+        let mut hash = Sha256::new();
+        for piece in [
+            instructions,
+            model,
+            &start_ms.to_string(),
+            &end_ms.to_string(),
+            &video_size.to_string(),
+            ref_text,
+        ] {
+            hash.update(piece.len().to_le_bytes());
+            hash.update(piece);
+        }
+        let key: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        dir.join(format!("{key}.json"))
+    });
+    if let Some(path) = &cache_path
+        && let Ok(text) = fs::read_to_string(path)
+        && let Ok(valid) = parse_and_validate(&text, start_ms, end_ms, duration_ms)
+    {
+        let name = path.file_stem().unwrap_or_default().to_string_lossy();
+        eprintln!(
+            "video-transcribe {label}: cached {}",
+            &name[..name.len().min(12)]
+        );
+        return Ok(valid);
+    }
+
+    let _scratch = if slice_clips {
+        let dir = ClipScratch::new()?;
+        let clip_path = dir.0.join("clip.mp4");
+        slice_window_clip(env, video, start_ms, clip_dur_ms, &clip_path).await?;
+        Some((dir, clip_path))
+    } else {
+        None
+    };
+    let media_path = _scratch.as_ref().map_or(video, |(_, path)| path.as_path());
+    let (val_start, val_end, val_dur) = if slice_clips {
+        (0, clip_dur_ms, clip_dur_ms)
+    } else {
+        (start_ms, end_ms, duration_ms)
+    };
+
+    let ask = |feedback: &str| format!("{instructions}\n{feedback}{INPUT_MARKER}\n{payload}");
+    let reply = ai::complete_video(env, model, &ask(""), media_path, WINDOW_TIMEOUT).await?;
+    let mut output = match parse_and_validate(&reply, val_start, val_end, val_dur) {
+        Ok(valid) => valid,
+        Err(problem) => {
+            eprintln!("video-transcribe {label}: validation failed ({problem}), re-asking once");
+            let feedback = format!(
+                "{FEEDBACK_MARKER}\n上一次输出没有通过校验:{problem}。请修正后重新输出完整严格 JSON。\n"
+            );
+            let retry =
+                ai::complete_video(env, model, &ask(&feedback), media_path, WINDOW_TIMEOUT).await?;
+            parse_and_validate(&retry, val_start, val_end, val_dur).map_err(|p| {
+                StepFailure::retry(format!("{label}: reply failed validation twice: {p}"))
+            })?
+        }
+    };
+    if slice_clips {
+        let upper = if duration_ms > 0 {
+            end_ms.min(duration_ms)
+        } else {
+            end_ms
+        };
+        for sec in &mut output.sections {
+            sec.start_ms = (sec.start_ms + start_ms).min(upper);
+            for kf in &mut sec.keyframes {
+                kf.ms = (kf.ms + start_ms).min(upper);
+            }
+        }
+    }
+    if let Some(path) = cache_path {
+        let tmp = path.with_extension("tmp");
+        let json = serde_json::to_string_pretty(&output)
+            .map_err(|e| StepFailure::permanent(e.to_string()))?;
+        fs::write(&tmp, format!("{json}\n"))?;
+        fs::rename(&tmp, &path)?;
+    }
     Ok(output)
 }
 
-fn read_subtitle(path: &Path) -> Result<Vec<Segment>, StepFailure> {
-    let segments = parse_srt(&fs::read_to_string(path)?);
-    if segments.is_empty() {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        return Err(StepFailure::permanent(format!("{name} has no usable cues")));
+struct ClipScratch(PathBuf);
+
+impl ClipScratch {
+    fn new() -> Result<Self, StepFailure> {
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("flori-clip-{}-{id}-{stamp}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
     }
-    Ok(segments)
+}
+
+impl Drop for ClipScratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn slice_window_clip(
+    env: &Env,
+    video: &Path,
+    start_ms: u64,
+    dur_ms: u64,
+    out: &Path,
+) -> Result<(), StepFailure> {
+    let start_s = format!("{:.3}", start_ms as f64 / 1000.0);
+    let dur_s = format!("{:.3}", dur_ms as f64 / 1000.0);
+    let path_env =
+        env_value_in(env, "PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
+    let lang_env = env_value_in(env, "LANG").unwrap_or_else(|| "C.UTF-8".into());
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-nostdin", "-v", "error", "-y", "-ss", &start_s, "-t", &dur_s, "-i",
+    ])
+    .arg(video)
+    .args([
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-vf",
+        "fps=2,scale='min(1280,iw)':-2",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "24",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "64k",
+        "-movflags",
+        "+faststart",
+    ])
+    .arg(out)
+    .stdin(Stdio::null())
+    .env_clear()
+    .env("PATH", path_env)
+    .env("LANG", lang_env);
+    if let Some(tmpdir) = env_value_in(env, "TMPDIR") {
+        cmd.env("TMPDIR", tmpdir);
+    }
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| StepFailure::retry(format!("ffmpeg slice clip: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(StepFailure::retry(format!(
+            "ffmpeg slice clip failed ({}): {}",
+            output.status,
+            stderr.trim()
+        )));
+    }
+    let bytes = fs::metadata(out)
+        .map_err(|e| StepFailure::retry(format!("stat sliced clip: {e}")))?
+        .len();
+    if bytes > MAX_DIRECT_VIDEO_BYTES {
+        return Err(StepFailure::permanent(format!(
+            "sliced clip is {bytes} bytes, still over {MAX_DIRECT_VIDEO_BYTES} byte limit"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn parse_and_validate(
+    reply: &str,
+    start_ms: u64,
+    end_ms: u64,
+    duration_ms: u64,
+) -> Result<WindowOutput, String> {
+    let mut body = reply.trim();
+    if body.starts_with("```") {
+        body = body.split_once('\n').map_or("", |(_, rest)| rest);
+        body = body.trim_end().trim_end_matches("```").trim();
+    }
+    let parsed: WindowOutput =
+        serde_json::from_str(body).map_err(|e| format!("不是合法 JSON({e})"))?;
+    let language = parsed.language.trim().to_ascii_lowercase();
+    if !VALID_LANGS.contains(&language.as_str()) {
+        return Err(format!("language {:?} 不在允许集合内", parsed.language));
+    }
+    if parsed.sections.is_empty() {
+        return Err("sections 为空".into());
+    }
+    let upper = if duration_ms > 0 {
+        end_ms.min(duration_ms)
+    } else {
+        end_ms
+    };
+    let mut prev_start = start_ms;
+    let mut sections = Vec::with_capacity(parsed.sections.len());
+    for (i, sec) in parsed.sections.into_iter().enumerate() {
+        if sec.start_ms + BOUNDARY_DRIFT_MS < start_ms || sec.start_ms > upper + BOUNDARY_DRIFT_MS {
+            return Err(format!(
+                "第 {} 节 start_ms={} 超出窗口 [{start_ms}, {upper}]",
+                i + 1,
+                sec.start_ms
+            ));
+        }
+        let sec_start = sec.start_ms.clamp(start_ms, upper).max(prev_start);
+        prev_start = sec_start;
+        let paragraphs: Vec<String> = sec
+            .paragraphs
+            .into_iter()
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if paragraphs.is_empty() {
+            return Err(format!("第 {} 节 paragraphs 为空", i + 1));
+        }
+        if sec.keyframes.len() > MAX_KEYFRAMES_PER_SECTION {
+            return Err(format!(
+                "第 {} 节 keyframes 有 {} 项,超过上限 {MAX_KEYFRAMES_PER_SECTION}",
+                i + 1,
+                sec.keyframes.len()
+            ));
+        }
+        let mut keyframes = Vec::with_capacity(sec.keyframes.len());
+        for kf in sec.keyframes {
+            let caption = kf.caption.trim().to_owned();
+            if caption.is_empty() {
+                return Err(format!("第 {} 节存在空 caption 的 keyframe", i + 1));
+            }
+            if kf.ms + BOUNDARY_DRIFT_MS < start_ms || kf.ms > upper + BOUNDARY_DRIFT_MS {
+                return Err(format!(
+                    "第 {} 节 keyframe ms={} 超出窗口 [{start_ms}, {upper}]",
+                    i + 1,
+                    kf.ms
+                ));
+            }
+            let ms = kf.ms.clamp(start_ms, upper);
+            keyframes.push(PlannedFrame { ms, caption });
+        }
+        sections.push(TranscriptSection {
+            start_ms: sec_start,
+            heading: sec.heading.trim().to_owned(),
+            paragraphs,
+            keyframes,
+        });
+    }
+    Ok(WindowOutput { language, sections })
+}
+
+async fn probe_duration_ms(video: &Path) -> Option<u64> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(video)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<f64>()
+        .ok()?;
+    (s.is_finite() && s > 0.0).then_some((s * 1000.0).round() as u64)
+}
+
+fn env_value_in(env: &Env, name: &str) -> Option<String> {
+    env.iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.to_string_lossy().into_owned())
+        .filter(|v| !v.is_empty())
 }
 
 /// Lenient SRT reader: index lines and unparseable blocks are skipped, markup is stripped and
@@ -301,7 +641,6 @@ fn strip_markup(line: &str) -> String {
     while let Some(open) = rest.find(['<', '{']) {
         out.push_str(&rest[..open]);
         rest = &rest[open..];
-        // `<` and `{` are one byte, so slicing past them stays on a char boundary.
         let skip = match markup_len(rest) {
             Some(len) => len,
             None => {

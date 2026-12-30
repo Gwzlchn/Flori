@@ -1,10 +1,7 @@
 //! Chinese detection, chunking with placeholders, per-chunk cache, validation with one re-ask,
-//! and the two output layouts (arXiv translation.md, bilingual video transcript.md). A Chinese
-//! video gets the punctuation pass in punctuate.rs instead, over the same chunks and replies.
-//! A segment whose reply still fails after the re-ask keeps its original text.
+//! and the two output layouts (arXiv translation.md, bilingual video transcript.md). A segment
+//! whose reply still fails after the re-ask keeps its original text.
 //! Rules: contract 1 "translate" in docs/contracts.md.
-
-mod punctuate;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -95,11 +92,26 @@ pub(crate) async fn run_with(job_dir: &Path, out_dir: &Path, env: &Env) -> StepR
         Pipeline::Video => {
             sections = pipeline::read_sections(job_dir)?;
             subtitle_zh = chinese_subtitle(job_dir, &sections)?;
-            let texts = sections.iter().filter(|s| s.has_text()).map(|s| &s.text);
-            texts.map(|t| protect(t, Pipeline::Video)).collect()
+            let texts = sections.iter().filter(|s| s.has_text()).map(|s| {
+                let heading = s.heading.trim();
+                if heading.is_empty() || subtitle_zh.is_some() {
+                    s.text.clone()
+                } else {
+                    format!("### {heading}\n\n{}", s.text)
+                }
+            });
+            texts.map(|t| protect(&t, Pipeline::Video)).collect()
         }
     };
-    let detected = detect(segments.iter().map(|s| s.text.as_str()));
+    let detected = match job.pipeline {
+        Pipeline::Video => detect(
+            sections
+                .iter()
+                .filter(|s| s.has_text())
+                .map(|s| s.text.as_str()),
+        ),
+        Pipeline::Arxiv => detect(segments.iter().map(|s| s.text.as_str())),
+    };
     let language = match job.pipeline {
         Pipeline::Video => transcribed_language(job_dir)?,
         Pipeline::Arxiv => None,
@@ -109,19 +121,12 @@ pub(crate) async fn run_with(job_dir: &Path, out_dir: &Path, env: &Env) -> StepR
         ("language".to_owned(), MetaValue::Text(language)),
         ("translated".to_owned(), MetaValue::Bool(false)),
     ]);
-    // A Chinese paper stays as it is. A Chinese transcript gets punctuation even when it came
-    // with some: neither subtitles nor whisper punctuate reliably.
-    let punctuate = detected == "zh" && job.pipeline == Pipeline::Video;
-    let limit = if punctuate {
-        punctuate::CHUNK_CHARS
-    } else {
-        CHUNK_CHARS
-    };
-    let chunks = chunk(&segments, limit);
+    // Both Chinese papers and Chinese videos (already proofread by video-transcribe) are skipped.
+    let chunks = chunk(&segments, CHUNK_CHARS);
     // A Chinese subtitle next to a Chinese transcript is no translation of it.
-    let subtitle_zh = subtitle_zh.filter(|_| !punctuate);
+    let subtitle_zh = subtitle_zh.filter(|_| detected != "zh");
     let skipped = match detected {
-        "zh" if !punctuate => Some("chinese"),
+        "zh" => Some("chinese"),
         // A subtitle translation costs no AI call, so neither length nor letter count matters.
         _ if subtitle_zh.is_some() => None,
         "unknown" => Some("unknown"),
@@ -134,24 +139,6 @@ pub(crate) async fn run_with(job_dir: &Path, out_dir: &Path, env: &Env) -> StepR
     let mut manifest = Manifest::default();
     if let Some(reason) = skipped {
         meta.insert("skipped_reason".into(), MetaValue::Text(reason.into()));
-    } else if punctuate {
-        let prompt = Prompt::load(env, PromptName::Punctuate)?.instructions();
-        let replies = ask_all(env, &job, &prompt, &segments, &chunks).await?;
-        let (punctuated, tally) = punctuate::apply(&sections, replies);
-        for line in &tally.log {
-            eprintln!("punctuate {line}");
-        }
-        let file = "transcript.md";
-        fs::write(
-            out_dir.join(file),
-            crate::video::render_transcript(&punctuated),
-        )?;
-        manifest.files.insert("transcript".into(), file.into());
-        meta.insert("punctuated".into(), MetaValue::Bool(true));
-        meta.insert("sections".into(), MetaValue::Int(segments.len() as i64));
-        meta.insert("kept_original".into(), MetaValue::Int(tally.kept as i64));
-        meta.insert("corrected".into(), MetaValue::Int(tally.corrected as i64));
-        meta.insert("reverted".into(), MetaValue::Int(tally.reverted as i64));
     } else {
         let (translated, source) = match subtitle_zh {
             Some(texts) => (texts.into_iter().map(Some).collect(), "subtitle"),
@@ -188,10 +175,8 @@ fn transcribed_language(job_dir: &Path) -> Result<Option<String>, StepFailure> {
 }
 
 /// The Chinese manual subtitle as the translation of each section with text, empty where no cue
-/// falls. video-transcribe keeps it when the audio told the original language, video-fetch when
-/// yt-dlp did. A cue belongs to the 30s window of its start, as transcript text does in
-/// video-frames. A cue whose window has no section, or whose section has no text, is dropped:
-/// there is no original to pair it with, also before the first section.
+/// falls. Cues are assigned to the semantic section whose interval `[start_ms, next_start_ms)`
+/// contains their start time; cues before the first section or on textless sections are dropped.
 fn chinese_subtitle(
     job_dir: &Path,
     sections: &[Section],
@@ -208,10 +193,11 @@ fn chinese_subtitle(
         return Ok(None);
     };
     let mut texts = vec![String::new(); sections.len()];
+    let starts: Vec<u64> = sections.iter().map(|s| s.start_ms).collect();
     for cue in crate::video::parse_srt(&fs::read_to_string(path)?) {
-        let window = cue.start_ms / pipeline::SECTION_MS * pipeline::SECTION_MS;
-        if let Ok(i) = sections.binary_search_by_key(&window, |s| s.start_ms) {
-            crate::video::push_text(&mut texts[i], &cue.text);
+        let idx = starts.partition_point(|&start| start <= cue.start_ms);
+        if idx > 0 {
+            crate::video::push_text(&mut texts[idx - 1], &cue.text);
         }
     }
     let with_text = sections.iter().zip(texts).filter(|(s, _)| s.has_text());
@@ -816,35 +802,81 @@ fn render_arxiv(blocks: &[Block], translated: Vec<Option<String>>) -> String {
     parts.join("\n\n") + "\n"
 }
 
-/// Per section: time heading, key frames, Chinese, then the original folded in a callout. Both
-/// texts are escaped like video-frames' transcript.md, so speech never turns into markup.
-/// A section without Chinese, None or empty, shows its original alone.
+/// Per section: heading with timestamp, annotated keyframes, Chinese paragraphs, then the
+/// original folded in a callout. Both texts are escaped like video-frames' transcript.md, so
+/// speech never turns into markup. A section without Chinese keeps its original alone.
 fn render_video(sections: &[Section], translated: Vec<Option<String>>) -> String {
     let mut translated = translated.into_iter().map(Option::unwrap_or_default);
     let mut out = String::new();
     for section in sections {
-        out.push_str(&format!("## {}\n\n", pipeline::clock(section.start_ms)));
+        let raw_heading = section.heading.trim();
+        let reply = if section.has_text() {
+            translated.next().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let (zh_heading, zh_body) = split_heading(&reply, !raw_heading.is_empty());
+        let time = pipeline::clock(section.start_ms);
+        let heading = if !zh_heading.is_empty() {
+            zh_heading
+        } else {
+            raw_heading
+        };
+        if heading.is_empty() {
+            out.push_str(&format!("## {time}\n\n"));
+        } else {
+            out.push_str(&format!(
+                "## [{time}] {}\n\n",
+                pipeline::escape_markdown(heading)
+            ));
+        }
         for frame in &section.frames {
-            out.push_str(&format!("![](assets/{frame})\n\n"));
+            let alt = pipeline::clean_alt(&frame.caption);
+            out.push_str(&format!("![{alt}](assets/{})\n\n", frame.file));
         }
         if section.has_text() {
-            let chinese = translated.next().unwrap_or_default();
-            let original = pipeline::escape_markdown(section.text.trim());
-            if chinese.trim().is_empty() {
-                // A section the Chinese subtitle leaves out keeps only its original.
-                out.push_str(&format!("{original}\n\n"));
+            let original = section.text.trim();
+            if zh_body.trim().is_empty() {
+                for para in original.split("\n\n") {
+                    let para = para.trim();
+                    if !para.is_empty() {
+                        out.push_str(&pipeline::escape_markdown(para));
+                        out.push_str("\n\n");
+                    }
+                }
                 continue;
             }
-            out.push_str(&pipeline::escape_markdown(chinese.trim()));
-            out.push_str("\n\n> [!quote]- 原文\n");
-            for line in original.lines() {
-                out.push_str(&format!("> {line}\n"));
+            for para in zh_body.trim().split("\n\n") {
+                let para = para.trim();
+                if !para.is_empty() {
+                    out.push_str(&pipeline::escape_markdown(para));
+                    out.push_str("\n\n");
+                }
+            }
+            out.push_str("> [!quote]- 原文\n");
+            for line in pipeline::escape_markdown(original).lines() {
+                if line.is_empty() {
+                    out.push_str(">\n");
+                } else {
+                    out.push_str(&format!("> {line}\n"));
+                }
             }
             out.push('\n');
         }
     }
     out.truncate(out.trim_end().len());
     out + "\n"
+}
+
+fn split_heading(reply: &str, expect_heading: bool) -> (&str, &str) {
+    let trimmed = reply.trim();
+    if expect_heading && let Some(rest) = trimmed.strip_prefix("### ") {
+        if let Some((head, body)) = rest.split_once('\n') {
+            return (head.trim(), body.trim());
+        }
+        return (rest.trim(), "");
+    }
+    ("", trimmed)
 }
 
 #[cfg(test)]

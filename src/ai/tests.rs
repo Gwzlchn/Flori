@@ -90,7 +90,7 @@ impl Fixture {
     /// then /usr/bin:/bin for python3. Never the user's PATH, where the real claude lives.
     pub(crate) fn env(&self) -> Vec<(OsString, OsString)> {
         let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake");
-        for tool in ["claude", "codex"] {
+        for tool in ["agy", "claude", "codex"] {
             let mode = fs::metadata(fake.join(tool)).map_or(0, |m| m.permissions().mode());
             assert!(mode & 0o111 != 0, "tests/fake/{tool} must be executable");
             for dir in ["/usr/bin", "/bin"] {
@@ -177,7 +177,7 @@ fn test_path_reaches_only_the_fakes() {
     let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake");
     assert_eq!(path, format!("{}:/usr/bin:/bin", fake.display()));
     for dir in path.split(':').skip(1) {
-        for tool in ["claude", "codex"] {
+        for tool in ["agy", "claude", "codex"] {
             assert!(!Path::new(dir).join(tool).exists(), "{dir}/{tool}");
         }
     }
@@ -246,7 +246,7 @@ async fn codex_reads_the_last_message_file() {
     let after = |flag: &str| args[args.iter().position(|a| *a == flag).unwrap() + 1];
     let (cwd, last) = (after("-C"), after("--output-last-message"));
     let fixed = format!(
-        "--ask-for-approval never exec --strict-config --ignore-user-config --ignore-rules \
+        "--ask-for-approval never exec --ignore-user-config --ignore-rules \
          --skip-git-repo-check --sandbox read-only --ephemeral --color never --json --model m-1 \
          -c history.persistence=\"none\" -c web_search=\"disabled\" -C {cwd} \
          --output-last-message {last} -"
@@ -633,4 +633,55 @@ fn the_fake_claude_rejects_malformed_messages() {
     for stdin in bad {
         assert_eq!(fake_claude_exit(&fx, &stdin), Some(2), "{stdin}");
     }
+}
+
+#[tokio::test]
+async fn agy_links_media_and_parses_stream_json_and_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("fig.jpg");
+    fs::write(&img, image_bytes("jpg", 32, 32)).unwrap();
+    let fx = Fixture::new(Pipeline::Arxiv, AiTool::Agy);
+    let reply = complete(
+        &fx.env(),
+        AiTool::Agy,
+        "gemini-4-carbon-high",
+        &format!("指令\n{INPUT_MARKER}\nhello"),
+        &[image(&img)],
+        20 * SECOND,
+    )
+    .await
+    .unwrap();
+    assert!(reply.starts_with("hello"), "{reply}");
+    let call = &fx.calls()[0];
+    assert_eq!(call["tool"], "agy");
+    assert_eq!(call["model"], "gemini-4-carbon-high");
+    assert_eq!(call["cwd_entries"], serde_json::json!(["img-1.jpg"]));
+
+    let vid = dir.path().join("video.mp4");
+    fs::write(&vid, b"mp4").unwrap();
+    let vfx = Fixture::new(Pipeline::Video, AiTool::Agy);
+    let vreply = complete_video(
+        &vfx.env(),
+        "gemini-helium-high",
+        "FAKE_VIDEO_TRANSCRIPT\nStartTime: 0",
+        &vid,
+        20 * SECOND,
+    )
+    .await
+    .unwrap();
+    assert!(vreply.contains("核心原理"), "{vreply}");
+    assert_eq!(
+        vfx.calls()[0]["cwd_entries"],
+        serde_json::json!(["video.mp4"])
+    );
+
+    assert_eq!(exit(ask(AiTool::Agy, "FAKE_AUTH").await.1), StepExit::Auth);
+    assert_eq!(
+        exit(ask(AiTool::Agy, "FAKE_RATE_LIMIT").await.1),
+        StepExit::Retry
+    );
+    assert_eq!(
+        exit(ask(AiTool::Agy, "FAKE_FAIL").await.1),
+        StepExit::Permanent
+    );
 }

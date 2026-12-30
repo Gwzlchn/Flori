@@ -238,6 +238,8 @@ fn source_fields(step: StepName, meta: &BTreeMap<String, MetaValue>) -> Vec<(&'s
         ],
         StepName::VideoTranscribe => {
             let transcript = match (text("origin"), text("subtitle_kind")) {
+                (Some("ai"), _) => Some("ai"),
+                (Some("ai+subtitle"), _) => Some("ai+subtitle"),
                 (Some("whisper"), _) => Some("whisper"),
                 (Some("subtitle"), Some(kind @ ("manual" | "ai"))) => Some(kind),
                 _ => None,

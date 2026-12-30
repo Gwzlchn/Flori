@@ -6,7 +6,7 @@ use std::{
 
 use super::{fetch::*, frames::*, transcribe::*, *};
 use crate::pipeline::{
-    self, Manifest, MetaValue, Section, StepExit, StepName, StepResult, read_json, write_manifest,
+    self, Manifest, MetaValue, Section, StepExit, StepResult, read_json, write_manifest,
 };
 
 fn fixture(name: &str) -> PathBuf {
@@ -483,7 +483,10 @@ fn keyframes_skip_flat_bursts_and_duplicates() {
         (60_000, white),           // flash
         (61_000, slide(2)),        // kept right after the flash
     ];
-    assert_eq!(pick_keyframes(&candidates), [1_000, 30_000, 61_000]);
+    assert_eq!(
+        pick_fallback_keyframes(&candidates, &[0, 30_000, 60_000]),
+        [(0, 1_000), (1, 30_000), (2, 61_000)]
+    );
 }
 
 /// `base` with a rectangle shifted by `amp` and a ±`checker` checkerboard on top, clamped.
@@ -522,101 +525,101 @@ fn moderately_close_hashes_are_decided_by_ssim() {
     }
     assert!(ssim(&base, &shaded) >= SSIM_DUPLICATE);
     assert!(ssim(&base, &changed) < SSIM_DUPLICATE);
-    assert_eq!(pick_keyframes(&[(0, base.clone()), (5_000, shaded)]), [0]);
-    assert_eq!(pick_keyframes(&[(0, base), (5_000, changed)]), [0, 5_000]);
+    assert_eq!(
+        pick_fallback_keyframes(&[(0, base.clone()), (5_000, shaded)], &[0]),
+        [(0, 0)]
+    );
+    assert_eq!(
+        pick_fallback_keyframes(&[(0, base), (5_000, changed)], &[0, 4_000]),
+        [(0, 0), (1, 5_000)]
+    );
 }
 
 #[test]
-fn each_section_keeps_at_most_two_frames_spread_over_it() {
-    assert_eq!(evenly_bounded(&[1, 2, 3, 4, 5], 3), [1, 3, 5]);
-    assert_eq!(evenly_bounded(&[1, 2], 3), [1, 2]);
+fn fallback_keeps_at_most_one_frame_per_semantic_section() {
     let candidates = vec![
-        (0, slide(0)),         // kept: first of its section
-        (10_000, slide(1)),    // thinned out: middle of three
-        (20_000, slide(2)),    // kept: last of its section
-        (40_000, slide(1)),    // kept: the frame it repeats was not kept
-        (3_600_000, slide(3)), // an hour in, still kept: no cap on the whole video
+        (0, slide(0)),         // kept for section 0
+        (10_000, slide(1)),    // skipped: section 0 already has one
+        (40_000, slide(2)),    // kept for section 1
+        (3_600_000, slide(3)), // kept for section 2
     ];
-    assert_eq!(pick_keyframes(&candidates), [0, 20_000, 40_000, 3_600_000]);
+    assert_eq!(
+        pick_fallback_keyframes(&candidates, &[0, 30_000, 3_600_000]),
+        [(0, 0), (1, 40_000), (2, 3_600_000)]
+    );
 }
 
 #[test]
-fn sections_group_text_and_frames_by_thirty_seconds() {
-    let segments = [
-        segment(0, 4_000, "Hello"),
-        segment(29_999, 31_000, "there."),
-        segment(30_000, 32_000, "Next"),
-        segment(95_000, 99_000, "第三节"),
-    ];
-    let frames = [
-        (1_000, "frame-1000.jpg".to_string()),
-        (61_000, "frame-61000.jpg".to_string()),
-        (62_000, "frame-62000.jpg".to_string()),
-    ];
-    let sections = build_sections(&segments, &frames);
-    let expected = [
-        (0, vec!["frame-1000.jpg"], "Hello there."),
-        (30_000, vec![], "Next"),
-        (60_000, vec!["frame-61000.jpg", "frame-62000.jpg"], ""),
-        (90_000, vec![], "第三节"),
-    ];
-    assert_eq!(sections.len(), expected.len());
-    for (section, (start_ms, frames, text)) in sections.iter().zip(expected) {
-        assert_eq!(section.start_ms, start_ms);
-        assert_eq!(section.frames, frames);
-        assert_eq!(section.text, text);
-    }
+fn windows_split_at_eight_minutes_and_merge_short_tail() {
+    assert_eq!(plan_windows(0), [(0, 480_000)]);
+    assert_eq!(plan_windows(300_000), [(0, 300_000)]);
+    assert_eq!(plan_windows(540_000), [(0, 540_000)]);
+    assert_eq!(plan_windows(600_000), [(0, 480_000), (480_000, 600_000)]);
+    assert_eq!(
+        plan_windows(1_000_000),
+        [(0, 480_000), (480_000, 1_000_000)]
+    );
 }
 
 #[test]
-fn transcript_markdown_has_timestamps_frames_and_escaped_text() {
+fn transcript_markdown_has_headings_annotated_frames_and_paragraphs() {
     let sections = [
         Section {
             start_ms: 0,
-            frames: vec!["frame-0.jpg".into(), "frame-12000.jpg".into()],
-            text: "It costs $5 and $10, see [1] or #rust *now*.".into(),
+            heading: "价格与标记".into(),
+            frames: vec![
+                crate::pipeline::Frame {
+                    file: "frame-0.jpg".into(),
+                    ms: 0,
+                    caption: "架构图 [A|B]".into(),
+                },
+                crate::pipeline::Frame {
+                    file: "frame-12000.jpg".into(),
+                    ms: 12_000,
+                    caption: String::new(),
+                },
+            ],
+            text: "It costs $5 and $10, see [1] or #rust *now*.\n\nSecond paragraph.".into(),
         },
         Section {
             start_ms: 60_000,
+            heading: String::new(),
             frames: vec![],
-            // A tilde fence would swallow every later heading; %% hides text in Obsidian.
             text: "~~~ 音乐 ~~~ 你好 100%% sure".into(),
         },
         Section {
             start_ms: 3_630_000,
+            heading: "尾声".into(),
             frames: vec![],
             text: "- not a list".into(),
         },
     ];
     assert_eq!(
         render_transcript(&sections),
-        "## 00:00\n\n\
-         ![](assets/frame-0.jpg)\n\n\
+        "## [00:00] 价格与标记\n\n\
+         ![架构图 A/B](assets/frame-0.jpg)\n\n\
          ![](assets/frame-12000.jpg)\n\n\
          It costs \\$5 and \\$10, see \\[1\\] or \\#rust \\*now\\*.\n\n\
+         Second paragraph.\n\n\
          ## 01:00\n\n\
          \\~~~ 音乐 ~~~ 你好 100\\%\\% sure\n\n\
-         ## 1:00:30\n\n\
+         ## [1:00:30] 尾声\n\n\
          \\- not a list\n"
     );
     assert_eq!(render_transcript(&[]), "\n");
 }
 
 #[test]
-fn transcript_json_matches_the_contract_shape() {
-    let transcript = Transcript {
-        language: None,
-        segments: vec![segment(0, 1, "a")],
-    };
-    assert_eq!(
-        serde_json::to_value(&transcript).unwrap(),
-        serde_json::json!({"language": null, "segments": [{"start_ms": 0, "end_ms": 1, "text": "a"}]})
-    );
-    let whisper: WhisperOutput = serde_json::from_str(
-        r#"{"language":"en","language_probability":0.97,"segments":[{"start_ms":0,"end_ms":1,"text":"a"}]}"#,
-    )
-    .unwrap();
-    assert_eq!(whisper.segments, transcript.segments);
+fn transcript_json_validates_windows_and_matches_contract() {
+    let valid = r#"```json
+{"language":"zh","sections":[{"start_ms":0,"heading":"原理","paragraphs":["第一段。","第二段。"],"keyframes":[{"ms":1200,"caption":"示意"}]}]}
+```"#;
+    let parsed = parse_and_validate(valid, 0, 60_000, 60_000).unwrap();
+    assert_eq!(parsed.language, "zh");
+    assert_eq!(parsed.sections.len(), 1);
+    assert!(parse_and_validate(r#"{"language":"zh","sections":[]}"#, 0, 60_000, 60_000).is_err());
+    let too_many = r#"{"language":"zh","sections":[{"start_ms":0,"heading":"x","paragraphs":["p"],"keyframes":[{"ms":1,"caption":"a"},{"ms":2,"caption":"b"},{"ms":3,"caption":"c"},{"ms":4,"caption":"d"}]}]}"#;
+    assert!(parse_and_validate(too_many, 0, 60_000, 60_000).is_err());
 }
 
 fn job_json(platform: &str, id: &str) -> String {
@@ -700,9 +703,9 @@ impl FetchRun {
         fs::read_to_string(self.job.path().join("steps/fake-yt-dlp.log")).unwrap_or_default()
     }
 
-    /// The fake whisper.py modes that ran, one per line.
+    /// The fake t2s.py runs logged, one per line.
     fn whisper_log(&self) -> String {
-        fs::read_to_string(self.job.path().join("steps/fake-whisper.log")).unwrap_or_default()
+        fs::read_to_string(self.job.path().join("steps/fake-t2s.log")).unwrap_or_default()
     }
 
     fn manifest(&self) -> Manifest {
@@ -1226,116 +1229,7 @@ async fn dropping_a_running_download_removes_the_cookie() {
     assert_eq!(names(run.tmp.path()), Vec::<String>::new());
 }
 
-/// Job dir with job.json and a finished video-fetch step holding the fixture video and,
-/// optionally, its subtitle.
-fn fixture_job(with_subtitle: bool) -> tempfile::TempDir {
-    let job = tempfile::tempdir().unwrap();
-    fs::write(job.path().join("job.json"), job_json("youtube", "local")).unwrap();
-    let fetch = job.path().join("steps/01-video-fetch");
-    fs::create_dir_all(&fetch).unwrap();
-    fs::copy(fixture("local-video.mp4"), fetch.join(VIDEO_FILE)).unwrap();
-    let mut manifest = Manifest {
-        title: Some("local".into()),
-        ..Manifest::default()
-    };
-    manifest.files.insert("video".into(), VIDEO_FILE.into());
-    if with_subtitle {
-        fs::copy(fixture("local-video.srt"), fetch.join(SUBTITLE_FILE)).unwrap();
-        manifest
-            .files
-            .insert("subtitle".into(), SUBTITLE_FILE.into());
-        manifest
-            .meta
-            .insert("subtitle_language".into(), MetaValue::Text("en".into()));
-    }
-    write_manifest(&fetch, &manifest).unwrap();
-    job
-}
-
-/// Runs a step into `steps/<nn>-<name>.tmp` and renames it like the executor does.
-async fn run_into(job: &Path, dir: &str, step: StepName) -> PathBuf {
-    let tmp = job.join(format!("steps/{dir}.tmp"));
-    fs::create_dir(&tmp).unwrap();
-    let result = match step {
-        StepName::VideoTranscribe => transcribe(job, &tmp).await,
-        StepName::VideoFrames => frames(job, &tmp).await,
-        _ => unreachable!(),
-    };
-    if let Err(failure) = result {
-        panic!("{step} failed: {:?} {}", failure.exit, failure.message);
-    }
-    let done = job.join(format!("steps/{dir}"));
-    fs::rename(&tmp, &done).unwrap();
-    done
-}
-
-/// Needs ffmpeg on PATH, so it runs inside the tools image.
-#[tokio::test]
-#[ignore = "needs ffmpeg"]
-async fn fixture_runs_transcribe_and_frames() {
-    let job = fixture_job(true);
-    let transcribed = run_into(job.path(), "02-video-transcribe", StepName::VideoTranscribe).await;
-    let manifest = pipeline::read_manifest(&transcribed).unwrap();
-    assert_eq!(
-        manifest.meta.get("origin"),
-        Some(&MetaValue::Text("subtitle".into()))
-    );
-    assert_eq!(
-        manifest.meta.get("language"),
-        Some(&MetaValue::Text("en".into()))
-    );
-    let transcript: Transcript = read_json(&transcribed.join(TRANSCRIPT_JSON)).unwrap();
-    assert_eq!(transcript.segments.len(), 3);
-
-    let framed = run_into(job.path(), "03-video-frames", StepName::VideoFrames).await;
-    let manifest = pipeline::read_manifest(&framed).unwrap();
-    assert_eq!(manifest.files["transcript"], "transcript.md");
-    assert_eq!(manifest.files["sections"], "sections.json");
-    assert!(!manifest.assets.is_empty());
-    for asset in &manifest.assets {
-        let bytes = fs::read(framed.join("assets").join(asset)).unwrap();
-        assert_eq!(&bytes[..2], [0xFF, 0xD8], "{asset} is not a JPEG");
-    }
-    let sections: Vec<Section> = read_json(&framed.join("sections.json")).unwrap();
-    assert_eq!(sections.len(), 1);
-    assert_eq!(sections[0].frames, manifest.assets);
-    assert!(
-        sections[0]
-            .text
-            .starts_with("A source creates one pipeline job.")
-    );
-    let md = fs::read_to_string(framed.join("transcript.md")).unwrap();
-    assert!(md.starts_with(&format!(
-        "## 00:00\n\n![](assets/{})\n\n",
-        manifest.assets[0]
-    )));
-    assert_eq!(
-        names(&framed),
-        ["assets", "manifest.json", "sections.json", "transcript.md"]
-    );
-}
-
-/// Needs ffmpeg, python3 with faster-whisper, FLORI_STEPS_DIR and FLORI_WHISPER_MODEL.
-#[tokio::test]
-#[ignore = "needs ffmpeg and faster-whisper"]
-async fn fixture_runs_whisper_without_subtitle() {
-    let job = fixture_job(false);
-    let transcribed = run_into(job.path(), "02-video-transcribe", StepName::VideoTranscribe).await;
-    let manifest = pipeline::read_manifest(&transcribed).unwrap();
-    assert_eq!(
-        manifest.meta.get("origin"),
-        Some(&MetaValue::Text("whisper".into()))
-    );
-    assert!(matches!(
-        manifest.meta.get("language_probability"),
-        Some(MetaValue::Float(p)) if (0.0..=1.0).contains(p)
-    ));
-    let _: Transcript = read_json(&transcribed.join(TRANSCRIPT_JSON)).unwrap();
-    assert_eq!(names(&transcribed), ["manifest.json", "transcript.json"]);
-}
-
-/// A finished video-fetch step whose video.mp4 holds the spoken language for the fake ffmpeg
-/// and whisper.py, plus `(logical name, file, content)` files and text meta.
+/// A finished video-fetch step with optional subtitle files and text meta.
 fn fetched_job(
     spoken: &str,
     files: &[(&str, &str, &str)],
@@ -1357,33 +1251,11 @@ fn fetched_job(
             .meta
             .insert(key.to_string(), MetaValue::Text(value.to_string()));
     }
+    manifest
+        .meta
+        .insert("duration_ms".into(), MetaValue::Int(60_000));
     write_manifest(&fetch, &manifest).unwrap();
     job
-}
-
-/// video-transcribe against tests/fixtures/video/fake/{ffmpeg,whisper.py}. Returns the
-/// manifest, the transcript and the whisper.py modes that ran, one per line.
-async fn transcribe_fake(job: &Path) -> (Manifest, Transcript, String) {
-    let env = TranscribeEnv {
-        ffmpeg: fixture("fake/ffmpeg").into(),
-        python: "python3".into(),
-        steps_dir: Some(fixture("fake").to_string_lossy().into_owned()),
-    };
-    let out = job.join("steps/02-video-transcribe.tmp");
-    fs::create_dir(&out).unwrap();
-    if let Err(failure) = transcribe_with(job, &out, &env).await {
-        panic!("{:?} {}", failure.exit, failure.message);
-    }
-    // No scratch audio or whisper output is left behind.
-    let left = names(&out);
-    let outputs = ["manifest.json", "subtitle_zh.srt", "transcript.json"];
-    assert!(
-        left.iter().all(|n| outputs.contains(&n.as_str())),
-        "{left:?}"
-    );
-    let log = fs::read_to_string(job.join("steps/fake-whisper.log")).unwrap_or_default();
-    let transcript = read_json(&out.join(TRANSCRIPT_JSON)).unwrap();
-    (pipeline::read_manifest(&out).unwrap(), transcript, log)
 }
 
 fn text(value: &str) -> MetaValue {
@@ -1391,131 +1263,184 @@ fn text(value: &str) -> MetaValue {
 }
 
 #[tokio::test]
-async fn an_ai_subtitle_is_the_transcript_only_in_the_spoken_language() {
-    let ai_zh = fs::read_to_string(fixture("bili-ai-zh.srt")).unwrap();
-    let ai_en = "1\n00:00:00,280 --> 00:00:02,600\nDuring the 2017 crash recovery\n\n";
-    let tracks = [
-        ("ai_subtitle_zh", "ai_subtitle_zh.srt", ai_zh.as_str()),
-        ("ai_subtitle_en", "ai_subtitle_en.srt", ai_en),
+async fn agy_transcribe_uses_reference_subs_and_caches_and_keeps_manual_zh() {
+    let fake_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake");
+    let home = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let path_env = format!("{}:/usr/bin:/bin", fake_dir.display());
+    let env = vec![
+        ("PATH".into(), path_env.into()),
+        ("HOME".into(), home.path().into()),
+        ("TMPDIR".into(), home.path().into()),
+        ("FLORI_CACHE_DIR".into(), cache.path().into()),
+        ("FLORI_VIDEO_MODEL".into(), "gemini-helium-high".into()),
     ];
 
-    // Mandarin audio: ai-zh is the transcript as it is; whisper only detects the language.
-    let job = fetched_job("zh", &tracks, &[]);
-    let (manifest, transcript, log) = transcribe_fake(job.path()).await;
-    assert_eq!(log, "detect\n");
-    assert_eq!(transcript.language.as_deref(), Some("zh"));
-    assert_eq!(transcript.segments, parse_srt(&ai_zh));
-    assert_eq!(
-        transcript.segments[5],
-        segment(11_520, 13_160, "一度浮盈3个亿")
+    let en = "1\n00:00:06,586 --> 00:00:09,630\nFAKE_VIDEO_TRANSCRIPT FAKE_VIDEO_EN\n";
+    let tw = "1\n00:00:06,586 --> 00:00:09,630\n中文参考翻译\n";
+    let job = fetched_job(
+        "en",
+        &[
+            ("manual_subtitle_en", "manual_subtitle_en.srt", en),
+            ("manual_subtitle_zh", "manual_subtitle_zh.srt", tw),
+        ],
+        &[],
     );
-    assert_eq!(manifest.meta["origin"], text("subtitle"));
-    assert_eq!(manifest.meta["subtitle_kind"], text("ai"));
-    assert_eq!(manifest.meta["language"], text("zh"));
-    assert_eq!(
-        manifest.meta["language_probability"],
-        MetaValue::Float(0.75)
-    );
-
-    // English audio takes the English track.
-    let job = fetched_job("en", &tracks, &[]);
-    let (manifest, transcript, log) = transcribe_fake(job.path()).await;
-    assert_eq!(log, "detect\n");
-    assert_eq!(
-        transcript.segments,
-        [segment(280, 2600, "During the 2017 crash recovery")]
-    );
-    assert_eq!(manifest.meta["subtitle_kind"], text("ai"));
+    let out = job.path().join("steps/02-video-transcribe.tmp");
+    fs::create_dir(&out).unwrap();
+    transcribe_with(job.path(), &out, &env).await.unwrap();
+    let manifest = pipeline::read_manifest(&out).unwrap();
+    assert_eq!(manifest.meta["origin"], text("ai+subtitle"));
     assert_eq!(manifest.meta["language"], text("en"));
-
-    // Japanese audio: both tracks are machine translations, so whisper transcribes.
-    let job = fetched_job("ja", &tracks, &[]);
-    let (manifest, transcript, log) = transcribe_fake(job.path()).await;
-    assert_eq!(log, "detect\ntranscribe\n");
-    assert_eq!(transcript.segments, [segment(0, 1000, "whisper ja")]);
-    assert_eq!(manifest.meta["origin"], text("whisper"));
-    assert!(!manifest.meta.contains_key("subtitle_kind"));
-    assert_eq!(manifest.meta["language"], text("ja"));
-}
-
-#[tokio::test]
-async fn the_audio_picks_the_manual_track_when_yt_dlp_did_not_know_the_language() {
-    let en = "1\n00:00:06,586 --> 00:00:09,630\nIn 2016, a group of researchers\n";
-    let tw = "1\n00:00:06,586 --> 00:00:09,630\n2016 年，一群研究人員——\n";
-    let manual = [
-        ("manual_subtitle_en", "manual_subtitle_en.srt", en),
-        ("manual_subtitle_zh", "manual_subtitle_zh.srt", tw),
-    ];
-    let translation = |job: &Path| {
-        fs::read_to_string(job.join("steps/02-video-transcribe.tmp/subtitle_zh.srt")).ok()
-    };
-
-    // TED-Ed (job 12): English audio. The English track is the transcript and the Chinese
-    // community translation the human translation, not the other way round.
-    let job = fetched_job("en", &manual, &[]);
-    let (manifest, transcript, log) = transcribe_fake(job.path()).await;
-    assert_eq!(log, "detect\n");
-    assert_eq!(transcript.language.as_deref(), Some("en"));
-    let researchers = segment(6586, 9630, "In 2016, a group of researchers");
-    assert_eq!(transcript.segments, [researchers]);
-    assert_eq!(manifest.meta["origin"], text("subtitle"));
-    assert_eq!(manifest.meta["subtitle_kind"], text("manual"));
-    assert_eq!(manifest.meta["language"], text("en"));
+    assert_eq!(manifest.meta["windows"], MetaValue::Int(1));
     assert_eq!(manifest.files["subtitle_zh"], "subtitle_zh.srt");
-    assert_eq!(translation(job.path()).as_deref(), Some(tw));
+    let transcript: Transcript = read_json(&out.join(TRANSCRIPT_JSON)).unwrap();
+    assert_eq!(transcript.sections.len(), 1);
+    assert_eq!(transcript.sections[0].heading, "Core mechanism");
+    assert_eq!(transcript.sections[0].keyframes.len(), 1);
 
-    // A Chinese video with only a Chinese track: it is the transcript and nothing translates it.
-    let job = fetched_job("zh", &manual[1..], &[]);
-    let (manifest, transcript, log) = transcribe_fake(job.path()).await;
-    assert_eq!(log, "detect\n");
-    assert_eq!(
-        transcript.segments,
-        [segment(6586, 9630, "2016 年，一群研究人員——")]
-    );
-    assert_eq!(manifest.meta["subtitle_kind"], text("manual"));
-    assert_eq!(manifest.meta["language"], text("zh"));
-    assert!(!manifest.files.contains_key("subtitle_zh"));
-    assert_eq!(translation(job.path()), None);
-
-    // A manual track in the spoken language comes before the AI one.
-    let mut both = manual.to_vec();
-    both.push((
-        "ai_subtitle_zh",
-        "ai_subtitle_zh.srt",
-        "1\n00:00:00,000 --> 00:00:01,000\nAI\n",
-    ));
-    let job = fetched_job("zh", &both, &[]);
-    let (manifest, transcript, _) = transcribe_fake(job.path()).await;
-    assert_eq!(manifest.meta["subtitle_kind"], text("manual"));
-    assert_eq!(transcript.segments[0].text, "2016 年，一群研究人員——");
-
-    // Japanese audio: neither track is the original, whisper transcribes, and the Chinese one
-    // still translates it.
-    let job = fetched_job("ja", &manual, &[]);
-    let (manifest, transcript, log) = transcribe_fake(job.path()).await;
-    assert_eq!(log, "detect\ntranscribe\n");
-    assert_eq!(transcript.segments, [segment(0, 1000, "whisper ja")]);
-    assert_eq!(manifest.meta["origin"], text("whisper"));
-    assert_eq!(translation(job.path()).as_deref(), Some(tw));
+    // Second run hits the window cache without calling agy again.
+    let log_before = fs::read_to_string(home.path().join("fake-ai.log")).unwrap();
+    assert_eq!(log_before.lines().count(), 1);
+    let out2 = job.path().join("steps/02-video-transcribe-2.tmp");
+    fs::create_dir(&out2).unwrap();
+    transcribe_with(job.path(), &out2, &env).await.unwrap();
+    let log_after = fs::read_to_string(home.path().join("fake-ai.log")).unwrap();
+    assert_eq!(log_after.lines().count(), 1);
 }
 
 #[tokio::test]
-async fn a_manual_subtitle_needs_no_audio_and_plain_whisper_no_detection() {
-    let srt = fs::read_to_string(fixture("local-video.srt")).unwrap();
-    let files = [("subtitle", "subtitle.srt", srt.as_str())];
-    let job = fetched_job("zh", &files, &[("subtitle_language", "en")]);
-    let (manifest, transcript, log) = transcribe_fake(job.path()).await;
-    assert_eq!(log, "");
-    assert_eq!(transcript.segments.len(), 3);
-    assert_eq!(manifest.meta["origin"], text("subtitle"));
-    assert_eq!(manifest.meta["subtitle_kind"], text("manual"));
-    assert_eq!(manifest.meta["language"], text("en"));
-    assert_eq!(manifest.meta["language_probability"], MetaValue::Float(1.0));
+async fn agy_transcribe_reasks_once_on_invalid_json() {
+    let fake_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake");
+    let home = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let path_env = format!("{}:/usr/bin:/bin", fake_dir.display());
+    let env = vec![
+        ("PATH".into(), path_env.into()),
+        ("HOME".into(), home.path().into()),
+        ("TMPDIR".into(), home.path().into()),
+        ("FLORI_CACHE_DIR".into(), cache.path().into()),
+        ("FLORI_VIDEO_MODEL".into(), "gemini-helium-high".into()),
+    ];
+    let sub = "1\n00:00:01,000 --> 00:00:02,000\nFAKE_VIDEO_TRANSCRIPT FAKE_VIDEO_BAD_ONCE\n";
+    let job = fetched_job("zh", &[("subtitle", "subtitle.srt", sub)], &[]);
+    let out = job.path().join("steps/02-video-transcribe.tmp");
+    fs::create_dir(&out).unwrap();
+    transcribe_with(job.path(), &out, &env).await.unwrap();
+    let log = fs::read_to_string(home.path().join("fake-ai.log")).unwrap();
+    assert_eq!(log.lines().count(), 2);
+}
 
-    let job = fetched_job("zh", &[], &[]);
-    let (manifest, transcript, log) = transcribe_fake(job.path()).await;
-    assert_eq!(log, "transcribe\n");
-    assert_eq!(transcript.segments, [segment(0, 1000, "whisper zh")]);
-    assert_eq!(manifest.meta["origin"], text("whisper"));
-    assert!(!manifest.meta.contains_key("subtitle_kind"));
+#[test]
+fn ref_subtitles_prefer_manual_order_zh_first_and_label_tracks() {
+    let job = fetched_job(
+        "zh",
+        &[
+            ("ai_subtitle_en", "ai_subtitle_en.srt", "en"),
+            ("ai_subtitle_zh", "ai_subtitle_zh.srt", "zh"),
+        ],
+        &[],
+    );
+    let fetch_dir = job.path().join("steps/01-video-fetch");
+    let fetched = pipeline::read_manifest(&fetch_dir).unwrap();
+    let tracks = collect_ref_subtitles(&fetch_dir, &fetched);
+    let langs: Vec<&str> = tracks.iter().map(|(l, _)| l.as_str()).collect();
+    assert_eq!(langs, ["zh", "en"]);
+
+    let job_manual = fetched_job(
+        "zh",
+        &[
+            ("manual_subtitle_en", "manual_subtitle_en.srt", "en"),
+            ("ai_subtitle_zh", "ai_subtitle_zh.srt", "zh"),
+        ],
+        &[],
+    );
+    let fetch_dir_m = job_manual.path().join("steps/01-video-fetch");
+    let fetched_m = pipeline::read_manifest(&fetch_dir_m).unwrap();
+    let langs_m: Vec<String> = collect_ref_subtitles(&fetch_dir_m, &fetched_m)
+        .into_iter()
+        .map(|(l, _)| l)
+        .collect();
+    assert_eq!(langs_m, ["en"]);
+
+    let verbose_en: Vec<Segment> = (0..400)
+        .map(|i| segment(480_000 + i * 1000, 480_500 + i * 1000, &"x".repeat(40)))
+        .collect();
+    let zh = vec![segment(485_000, 487_000, "关键中文术语")];
+    let tracks = [("zh".into(), zh), ("en".into(), verbose_en)];
+    let text = window_ref_text(&tracks, 480_000, 960_000, 0);
+    assert!(text.contains("--- 字幕轨 (zh) ---\n[08:05] 关键中文术语"));
+    assert!(text.contains("--- 字幕轨 (en) ---\n[08:00] "));
+    assert!(text.chars().count() < 16_500);
+    let clip_text = window_ref_text(&tracks, 480_000, 960_000, 480_000);
+    assert!(clip_text.contains("--- 字幕轨 (zh) ---\n[00:05] 关键中文术语"));
+    assert!(clip_text.contains("--- 字幕轨 (en) ---\n[00:00] "));
+}
+
+#[test]
+fn parse_and_validate_rejects_out_of_window_keyframe_ms() {
+    let reply = r#"{"language":"zh","sections":[{"start_ms":480000,"heading":"核心逻辑拆解","paragraphs":["这一节讲解后续推导。"],"keyframes":[{"ms":12000,"caption":"误写成相对窗口的时间戳"}]}]}"#;
+    let err = parse_and_validate(reply, 480_000, 960_000, 1_850_912).unwrap_err();
+    assert!(err.contains("keyframe ms=12000"), "{err}");
+    assert!(err.contains("[480000, 960000]"), "{err}");
+}
+
+#[tokio::test]
+async fn multi_window_transcribe_slices_clips_and_shifts_timestamps() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fake_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake");
+    let bin = tempfile::tempdir().unwrap();
+    let ffmpeg = bin.path().join("ffmpeg");
+    let log = bin.path().join("ffmpeg.log");
+    fs::write(
+        &ffmpeg,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> {}\nfor last; do :; done\nprintf 'clip' > \"$last\"\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ffmpeg, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let home = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let path_env = format!(
+        "{}:{}:/usr/bin:/bin",
+        bin.path().display(),
+        fake_dir.display()
+    );
+    let env = vec![
+        ("PATH".into(), path_env.into()),
+        ("HOME".into(), home.path().into()),
+        ("TMPDIR".into(), home.path().into()),
+        ("FLORI_CACHE_DIR".into(), cache.path().into()),
+        ("FLORI_VIDEO_MODEL".into(), "gemini-helium-high".into()),
+    ];
+
+    let sub = "1\n00:00:01,000 --> 00:00:02,000\nFAKE_VIDEO_TRANSCRIPT\n\n\
+        2\n00:08:01,000 --> 00:08:02,000\nFAKE_VIDEO_TRANSCRIPT\n";
+    let job = fetched_job("zh", &[("subtitle", "subtitle.srt", sub)], &[]);
+    let fetch_dir = job.path().join("steps/01-video-fetch");
+    let mut fetch_manifest = pipeline::read_manifest(&fetch_dir).unwrap();
+    fetch_manifest
+        .meta
+        .insert("duration_ms".into(), MetaValue::Int(600_000));
+    write_manifest(&fetch_dir, &fetch_manifest).unwrap();
+
+    let out = job.path().join("steps/02-video-transcribe.tmp");
+    fs::create_dir(&out).unwrap();
+    transcribe_with(job.path(), &out, &env).await.unwrap();
+
+    let calls = fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = calls.lines().collect();
+    assert_eq!(lines.len(), 2, "{calls}");
+    assert!(lines[0].contains("-ss 0.000 -t 480.000"), "{}", lines[0]);
+    assert!(lines[1].contains("-ss 480.000 -t 120.000"), "{}", lines[1]);
+
+    let transcript: Transcript = read_json(&out.join(TRANSCRIPT_JSON)).unwrap();
+    assert_eq!(transcript.sections.len(), 2);
+    assert_eq!(transcript.sections[0].start_ms, 0);
+    assert_eq!(transcript.sections[1].start_ms, 480_000);
+    assert_eq!(transcript.sections[1].keyframes[0].ms, 481_000);
 }

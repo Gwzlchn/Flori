@@ -23,10 +23,31 @@ pub(crate) fn config(root: &Path) -> Config {
         public_url: "http://nas.lan:8780".into(),
         vault_name: "flori".into(),
         ai_tool: AiTool::Claude,
-        ai_model_note: "model-note".into(),
-        ai_model_translate: "model-translate".into(),
+        ai_models: BTreeMap::from([
+            (
+                AiTool::Agy,
+                crate::ToolModels {
+                    note: "agy-note".into(),
+                    translate: "agy-translate".into(),
+                },
+            ),
+            (
+                AiTool::Codex,
+                crate::ToolModels {
+                    note: "codex-note".into(),
+                    translate: "codex-translate".into(),
+                },
+            ),
+            (
+                AiTool::Claude,
+                crate::ToolModels {
+                    note: "model-note".into(),
+                    translate: "model-translate".into(),
+                },
+            ),
+        ]),
+        agy_model_video: "agy-video".into(),
         bili_sessdata: None,
-        whisper_model: root.join("models/whisper-base"),
         claude_oauth_token: None,
         codex_home: None,
     }
@@ -34,7 +55,11 @@ pub(crate) fn config(root: &Path) -> Config {
 
 pub(crate) fn tools() -> Tools {
     Tools {
-        cli_version: "1.0".into(),
+        cli_versions: BTreeMap::from([
+            (AiTool::Agy, "1.6.6".into()),
+            (AiTool::Codex, "0.177.4".into()),
+            (AiTool::Claude, "1.0".into()),
+        ]),
         ytdlp_version: "2026.10.21".into(),
     }
 }
@@ -110,6 +135,7 @@ impl World {
         let created = db::create_jobs(
             &self.db,
             &self.config,
+            self.config.ai_tool,
             "1.0",
             self.domain_id,
             None,
@@ -310,12 +336,10 @@ async fn steps_get_only_whitelisted_env_and_outputs_reach_the_job() {
             "FLORI_CACHE_DIR",
             "FLORI_STEPS_DIR",
             "HTTPS_PROXY",
-            "HTTP_PROXY"
+            "HTTP_PROXY",
+            "NO_PROXY",
+            "no_proxy"
         ])
-    );
-    assert_eq!(
-        env("video-transcribe"),
-        with(&["FLORI_STEPS_DIR", "FLORI_WHISPER_MODEL"])
     );
     assert_eq!(env("video-frames"), with(&[]));
     let ai = [
@@ -326,7 +350,13 @@ async fn steps_get_only_whitelisted_env_and_outputs_reach_the_job() {
         "FLORI_PROMPTS_DIR",
         "HTTPS_PROXY",
         "HTTP_PROXY",
+        "NO_PROXY",
+        "no_proxy",
     ];
+    assert_eq!(
+        env("video-transcribe"),
+        with(&[&ai[..], &["FLORI_CACHE_DIR", "FLORI_VIDEO_MODEL"]].concat())
+    );
     assert_eq!(env("note"), with(&ai));
     assert_eq!(
         env("translate"),
@@ -334,7 +364,7 @@ async fn steps_get_only_whitelisted_env_and_outputs_reach_the_job() {
     );
     assert_eq!(env("publish"), with(&["FLORI_VAULT_DIR"]));
     // Each its own cache, outside the step directories.
-    for step in ["video-fetch", "translate"] {
+    for step in ["video-fetch", "video-transcribe", "translate"] {
         let env = fs::read_to_string(dir.join(format!("fake/{step}.env"))).unwrap();
         let cache = dir.join("cache").join(step);
         let line = format!("FLORI_CACHE_DIR={}\n", cache.display());
@@ -343,7 +373,7 @@ async fn steps_get_only_whitelisted_env_and_outputs_reach_the_job() {
     }
     let translate = fs::read_to_string(dir.join("fake/translate.env")).unwrap();
     assert!(translate.contains("LANG=C.UTF-8"));
-    for step in ["note", "translate"] {
+    for step in ["video-transcribe", "note", "translate"] {
         let env = fs::read_to_string(dir.join(format!("fake/{step}.env"))).unwrap();
         let ai_log = format!("FLORI_AI_LOG_DIR={}\n", dir.join("ai").display());
         assert!(env.contains(&ai_log), "{step}: {env}");
@@ -400,9 +430,9 @@ async fn ai_steps_get_the_prompts_stored_when_each_attempt_starts() {
             "note-arxiv.md",
             "note-images.md",
             "note-video.md",
-            "punctuate.md",
             "translate.domain.md",
-            "translate.md"
+            "translate.md",
+            "video-transcribe.md"
         ]
     );
     assert_eq!(note["note-video.md"], "自定义笔记提示词");
@@ -420,9 +450,9 @@ async fn ai_steps_get_the_prompts_stored_when_each_attempt_starts() {
     set(PromptName::NoteVideo, None, None).await;
     set(PromptName::Translate, Some(w.domain_id), None).await;
     set(
-        PromptName::Punctuate,
+        PromptName::VideoTranscribe,
         Some(w.domain_id),
-        Some("保留口头禅。"),
+        Some("保留英文术语。"),
     )
     .await;
     db::retry_job(&w.db, id).await.unwrap().unwrap();
@@ -435,12 +465,12 @@ async fn ai_steps_get_the_prompts_stored_when_each_attempt_starts() {
     );
     assert!(!retried.contains_key("translate.domain.md"));
     assert_eq!(
-        retried["punctuate.domain.md"],
-        "## 领域要求(ml)\n\n保留口头禅。\n"
+        retried["video-transcribe.domain.md"],
+        "## 领域要求(ml)\n\n保留英文术语。\n"
     );
     assert_eq!(
-        fs::read_to_string(dir.join("prompts/punctuate.domain.md")).unwrap(),
-        retried["punctuate.domain.md"]
+        fs::read_to_string(dir.join("prompts/video-transcribe.domain.md")).unwrap(),
+        retried["video-transcribe.domain.md"]
     );
 }
 
@@ -472,7 +502,6 @@ async fn proxies_by_step_and_platform() {
             wake: Notify::new(),
             running: Mutex::default(),
             global: Semaphore::new(2),
-            whisper: Semaphore::new(1),
             ai: Semaphore::new(1),
         };
         for (job, dir) in &jobs {
@@ -482,7 +511,9 @@ async fn proxies_by_step_and_platform() {
                 let env: BTreeMap<&OsStr, Option<&OsStr>> = cmd.as_std().get_envs().collect();
                 let want = match (name, platform) {
                     (StepName::VideoFetch, Platform::Youtube) => video_proxy.or(flori_proxy),
-                    (StepName::Note | StepName::Translate, _) => flori_proxy,
+                    (StepName::VideoTranscribe | StepName::Note | StepName::Translate, _) => {
+                        flori_proxy
+                    }
                     _ => None,
                 };
                 for key in ["HTTPS_PROXY", "HTTP_PROXY"] {
@@ -639,6 +670,7 @@ async fn ai_credentials_reach_only_ai_steps() {
         let created = db::create_jobs(
             &db,
             config,
+            config.ai_tool,
             "1.0",
             domain,
             None,
@@ -662,12 +694,14 @@ async fn ai_credentials_reach_only_ai_steps() {
         env_names(job_dir(&codex.data_dir, id).join(format!("fake/{step}.env")))
     };
     let (video, paper) = (ids[0], ids[1]);
-    for step in ["note", "translate"] {
+    for step in ["video-transcribe", "note", "translate"] {
         let names = env(video, step);
         assert!(
             names.contains("CLAUDE_CODE_OAUTH_TOKEN") && names.contains("CODEX_HOME"),
             "{step}"
         );
+    }
+    for step in ["note", "translate"] {
         let names = env(paper, step);
         assert!(
             names.contains("CLAUDE_CODE_OAUTH_TOKEN") && !names.contains("CODEX_HOME"),
@@ -676,7 +710,6 @@ async fn ai_credentials_reach_only_ai_steps() {
     }
     for (id, step) in [
         (video, "video-fetch"),
-        (video, "video-transcribe"),
         (video, "video-frames"),
         (video, "publish"),
         (paper, "arxiv-fetch"),
@@ -832,27 +865,18 @@ async fn ai_steps_run_one_at_a_time_and_waiting_holds_no_global_slot() {
 }
 
 #[tokio::test]
-async fn whisper_steps_run_one_at_a_time_and_apart_from_the_ai_lock() {
+async fn video_transcribe_shares_the_ai_lock() {
     let w = world().await;
-    let mut ids = Vec::new();
-    for link in [YT, BV] {
-        let id = w.job(link, TranslateMode::Off).await;
-        skip_to(&w.db, id, StepName::VideoTranscribe).await;
-        fake(&w.config, id, "video-transcribe", "hang");
-        ids.push(id);
-    }
-    let exec = w.start().await;
-    let transcribes = |s: &[(i64, String)]| count(s, "video-transcribe");
-    sample(&w, &ids, |s| transcribes(s) == 1, |s| transcribes(s) <= 1).await;
-    // The second transcribe now waits for the whisper lock. A note arriving after it must run
-    // beside the first, which it cannot if whisper and ai share a lock.
+    let id = w.job(YT, TranslateMode::Off).await;
+    skip_to(&w.db, id, StepName::VideoTranscribe).await;
+    fake(&w.config, id, "video-transcribe", "hang");
     let noter = w.job("2401.12345", TranslateMode::Off).await;
     skip_to(&w.db, noter, StepName::Note).await;
     fake(&w.config, noter, "note", "hang");
-    ids.push(noter);
-    exec.wake();
-    let both = |s: &[(i64, String)]| count(s, "note") == 1 && transcribes(s) == 1;
-    sample(&w, &ids, both, |s| transcribes(s) <= 1).await;
+    let ids = vec![id, noter];
+    let exec = w.start().await;
+    let ai_running = |s: &[(i64, String)]| count(s, "video-transcribe") + count(s, "note");
+    sample(&w, &ids, |s| ai_running(s) == 1, |s| ai_running(s) <= 1).await;
     cancel_all(&w, &exec, &ids).await;
 }
 

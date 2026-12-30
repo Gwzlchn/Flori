@@ -64,7 +64,15 @@ const content = computed((): Row[] => {
   const size = number(fetched, "filesize_bytes");
   const origin = text(transcribed, "origin");
   const kind = text(transcribed, "subtitle_kind");
-  const source = origin === "whisper" ? "whisper" : origin === "subtitle" ? transcriptSource[kind ?? ""] ?? "字幕" : undefined;
+  const source = origin === "ai"
+    ? "AI 视频直读"
+    : origin === "ai+subtitle"
+      ? "AI 视频直读(含参考字幕)"
+      : origin === "whisper"
+        ? "whisper"
+        : origin === "subtitle"
+          ? transcriptSource[kind ?? ""] ?? "字幕"
+          : undefined;
   const subtitle = text(fetched, "subtitle_language") ?? (origin === "subtitle" ? text(transcribed, "language") : undefined);
   const spoken = video
     ? language(text(transcribed, "language"), number(transcribed, "language_probability"))

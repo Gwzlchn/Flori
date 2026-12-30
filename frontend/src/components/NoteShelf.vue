@@ -97,8 +97,8 @@ function facts(job: Job): string {
           </span>
           <small class="meta">
             #{{ job.id }} · {{ platformText[job.platform] }} · {{ place(job) }} · {{ shortTime(job.created) }}
-            <template v-if="job.status === 'running' && job.current_step"> · {{ stepLabel(job.current_step, job.punctuates) }}</template>
-            <template v-if="job.status === 'failed' && job.current_step"> · {{ failedAt(job.current_step, job.punctuates) }}</template>
+            <template v-if="job.status === 'running' && job.current_step"> · {{ stepLabel(job.current_step) }}</template>
+            <template v-if="job.status === 'failed' && job.current_step"> · {{ failedAt(job.current_step) }}</template>
           </small>
         </a>
       </li>

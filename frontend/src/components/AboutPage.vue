@@ -45,16 +45,17 @@ const cards = computed((): { heading: string; rows: Row[] }[] => {
     { heading: "版本与 AI", rows: [
       { label: "版本", text: `v${system.version}` },
       { label: "构建提交", text: system.commit },
-      { label: "AI 工具", text: system.ai.tool },
-      { label: "笔记模型", text: system.ai.model_note },
-      { label: "翻译模型", text: system.ai.model_translate },
-      { label: "CLI 版本", text: system.ai.cli_version },
+      { label: "默认 AI 工具", text: system.ai.tool },
+      { label: "视频转写模型", text: system.video_model },
+      ...system.ai_tools.flatMap((t) => [
+        { label: `${t.tool} CLI`, text: t.cli_version },
+        { label: `${t.tool} 模型`, text: `笔记 ${t.model_note} · 翻译 ${t.model_translate}` },
+      ]),
     ] },
     { heading: "来源与工具", rows: [
       configured("B站登录态", system.bili_login),
       configured("代理", system.proxy),
       { label: "yt-dlp 版本", text: system.ytdlp_version },
-      { label: "whisper 模型", text: system.whisper_model },
     ] },
     { heading: "存储与内容", rows: [
       { label: "数据目录", text: system.data_dir },

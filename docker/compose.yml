@@ -1,7 +1,7 @@
 # NAS stack. Always run through `just up`, which passes two env files from .local/:
-#   deploy.env   host values: FLORI_DATA_DIR, FLORI_PUBLIC_URL, CLAUDE_HOME, DAV_DOMAIN, DAV_IP
+#   deploy.env   host values: FLORI_DATA_DIR, FLORI_PUBLIC_URL, HOST_HOME
 #   secrets.env  secrets; each service takes only the names listed here
-# flori never receives the AliDNS key or the WebDAV password.
+# Neither flori nor flori-dav receives the AliDNS key; flori never receives the WebDAV password.
 name: flori-home
 
 services:
@@ -12,7 +12,7 @@ services:
     init: true
     restart: unless-stopped
     ports:
-      - "8780:8780"
+      - "0.0.0.0:8780:8780"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
@@ -25,9 +25,15 @@ services:
       # FLORI_VIDEO_PROXY.
       FLORI_PROXY: http://host.docker.internal:11081
       FLORI_VIDEO_PROXY: http://host.docker.internal:7897
-      FLORI_AI_TOOL: claude
-      FLORI_AI_MODEL_NOTE: claude-opus-5-5
-      FLORI_AI_MODEL_TRANSLATE: claude-sonnet-5-5
+      FLORI_AI_TOOL: agy
+      FLORI_AGY_MODEL_NOTE: gemini-4-carbon-high
+      FLORI_AGY_MODEL_TRANSLATE: gemini-helium-high
+      FLORI_AGY_MODEL_VIDEO: gemini-helium-high
+      FLORI_CODEX_MODEL_NOTE: gpt-6.3-astra
+      FLORI_CODEX_MODEL_TRANSLATE: gpt-6-luna
+      FLORI_CLAUDE_MODEL_NOTE: claude-opus-5-5
+      FLORI_CLAUDE_MODEL_TRANSLATE: claude-sonnet-5-5
+      CODEX_HOME: /home/flori/.codex
       FLORI_WEB_USER: ${FLORI_WEB_USER:?}
       FLORI_WEB_PASSWORD: ${FLORI_WEB_PASSWORD:?}
       FLORI_BILI_SESSDATA: ${BILI_SESSDATA:-}
@@ -35,9 +41,11 @@ services:
       - ${FLORI_DATA_DIR:?}:/data
       # Writable HOME for yt-dlp caches and the CLI's own .claude.json; never the host one.
       - ${FLORI_DATA_DIR:?}/home:/home/flori
-      # Shared login with the host CLI. Mount the directory, not single files: token refresh
-      # replaces files by rename. The container must run as the owner of this directory.
-      - ${CLAUDE_HOME:?}:/home/flori/.claude
+      # Shared logins with the host CLIs. Mount directories, not single files: token refresh
+      # replaces files by rename. The container must run as the owner of these directories.
+      - ${HOST_HOME:?}/.claude:/home/flori/.claude
+      - ${HOST_HOME:?}/.codex:/home/flori/.codex
+      - ${HOST_HOME:?}/.gemini:/home/flori/.gemini
     logging:
       driver: json-file
       options:
@@ -55,33 +63,17 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    # Every request that carries a wrong WebDAV password costs a bcrypt check of tens of
-    # milliseconds (one with no password is refused at once), and all public clients arrive from
-    # the one ECS address, so nothing can throttle them by source. One CPU caps that load: under
-    # attack the public site slows down, the pipeline and the rest of the NAS do not. Caddy is one
-    # Go process of a few dozen MiB and threads; the memory and pid limits only stop a runaway.
     cpus: "1"
     mem_limit: 256m
     pids_limit: 256
     restart: unless-stopped
     ports:
-      - "8790:8790"
-      - "8791:8791"
-      # The web UI for clients outside the LAN (ECS :8792 relays here).
-      - "8792:8792"
+      - "0.0.0.0:8790:8790"
     environment:
-      DAV_DOMAIN: ${DAV_DOMAIN:?}
-      DAV_IP: ${DAV_IP:?}
       DAV_USER: ${DAV_USER:?}
       DAV_HASH: ${DAV_HASH:?}
-      ALIYUN_ACCESS_KEY_ID: ${ALIYUN_ACCESS_KEY_ID:?}
-      ALIYUN_ACCESS_KEY_SECRET: ${ALIYUN_ACCESS_KEY_SECRET:?}
-      ACME_CA: https://acme-v02.api.letsencrypt.org/directory
     volumes:
       - ./dav.Caddyfile:/etc/caddy/Caddyfile:ro
-      # Certificates and the ACME account; kept outside FLORI_DATA_DIR so flori never sees them.
-      - ../.local/flori-dav/data:/data
-      - ../.local/flori-dav/config:/config
       - ${FLORI_DATA_DIR:?}/vault:/vault
     logging:
       driver: json-file

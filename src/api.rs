@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::pipeline::{
-    AiSpec, FeedKind, MetaValue, Pipeline, Platform, PromptName, StepName, TranslateMode,
+    AiSpec, AiTool, FeedKind, MetaValue, Pipeline, Platform, PromptName, StepName, TranslateMode,
 };
 
 /// Only the drift test builds the document; the server never serves it.
@@ -217,6 +217,9 @@ pub struct FeedSubmit {
     /// 1-20 items.
     pub items: Vec<FeedPick>,
     pub translate: Option<TranslateMode>,
+    /// Optional AI tool override; omitted or null uses the server default.
+    #[serde(default)]
+    pub ai_tool: Option<AiTool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -248,6 +251,9 @@ pub struct SubmitJob {
     pub collection_id: Option<i64>,
     /// Default `auto`.
     pub translate: Option<TranslateMode>,
+    /// Optional AI tool override; omitted or null uses the server default.
+    #[serde(default)]
+    pub ai_tool: Option<AiTool>,
 }
 
 #[derive(Debug, Clone, Deserialize, IntoParams)]
@@ -290,11 +296,6 @@ pub struct JobSummary {
     pub current_step: Option<StepName>,
     /// Exit code of `current_step`; 30 means credentials expired.
     pub current_exit_code: Option<i32>,
-    /// translate adds punctuation to a Chinese transcript instead of translating it, so pages
-    /// name that step 加标点. Set by the job detail, and by the job list where `current_step` is
-    /// translate, the one step name the list shows; false elsewhere.
-    #[sqlx(skip)]
-    pub punctuates: bool,
     pub created: String,
     pub updated: String,
 }
@@ -331,9 +332,6 @@ pub struct StepInfo {
     /// `meta.skipped_reason` from the step manifest.
     #[sqlx(skip)]
     pub skipped_reason: Option<String>,
-    /// translate on a Chinese video, which gets punctuation instead of a translation.
-    #[sqlx(skip)]
-    pub punctuation: Option<Punctuation>,
     /// `manifest.meta` of a succeeded step as written; empty before it succeeds.
     #[sqlx(skip)]
     pub meta: BTreeMap<String, MetaValue>,
@@ -346,20 +344,6 @@ pub struct StepInfo {
     pub ai_calls: Vec<AiCall>,
     pub started: Option<String>,
     pub finished: Option<String>,
-}
-
-/// From translate's `meta.punctuated`, `meta.sections`, `meta.kept_original`, `meta.corrected`
-/// and `meta.reverted`. Jobs punctuated before corrections existed report 0 for the last two.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct Punctuation {
-    /// Sections with text sent to the AI.
-    pub sections: u32,
-    /// Sections without the AI's punctuation; they keep the transcribed text.
-    pub kept_original: u32,
-    /// Same-sounding ideographs the AI put in for misheard ones, counted as runs.
-    pub corrected: u32,
-    /// Other changes of the AI, put back as transcribed, counted as runs.
-    pub reverted: u32,
 }
 
 /// The record of one AI CLI call. Its files hold untrusted transcript and model text.
@@ -444,16 +428,17 @@ pub struct SystemInfo {
     pub version: String,
     /// Short commit the binary was built from; `unknown` when the build did not say.
     pub commit: String,
-    /// What new jobs get: the configured tool and models and the CLI version probed at start
-    /// (`unknown` when the CLI did not answer).
+    /// Default AI tool and its configured models and probed CLI version.
     pub ai: AiSpec,
+    /// All supported AI tools with their configured models and probed CLI versions.
+    pub ai_tools: Vec<AiSpec>,
+    /// Model used by `video-transcribe` (via `agy`).
+    pub video_model: String,
     /// Whether a Bilibili SESSDATA is configured. Says nothing about it still being valid.
     pub bili_login: bool,
     pub proxy: bool,
     /// Probed at start; `unknown` when yt-dlp did not answer.
     pub ytdlp_version: String,
-    /// Last path component of the whisper model directory, e.g. `whisper-base`.
-    pub whisper_model: String,
     pub data_dir: String,
     pub vault_name: String,
     /// Space left for the server's user on the filesystem of `data_dir`; null when unknown.

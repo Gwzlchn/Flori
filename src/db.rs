@@ -22,8 +22,8 @@ use crate::{
         StepStatus,
     },
     pipeline::{
-        AiSpec, JOB_FILE, JobSpec, Pipeline, Platform, PromptName, Source, StepName, TranslateMode,
-        job_key, parse_feed, plan,
+        AiSpec, AiTool, JOB_FILE, JobSpec, Pipeline, Platform, PromptName, Source, StepName,
+        TranslateMode, job_key, parse_feed, plan,
     },
     prompts,
 };
@@ -293,9 +293,11 @@ pub async fn steps(db: &SqlitePool, job_id: i64) -> sqlx::Result<Vec<StepInfo>> 
 
 /// Inserts one job per source with its steps and `job.json`, in one transaction. Each result is
 /// `Ok(new job)` or `Err(existing job)` for a duplicate. A failed `job.json` write rolls back.
+#[allow(clippy::too_many_arguments)]
 pub async fn create_jobs(
     db: &SqlitePool,
     config: &Config,
+    ai_tool: AiTool,
     cli_version: &str,
     domain_id: i64,
     collection_id: Option<i64>,
@@ -364,6 +366,7 @@ pub async fn create_jobs(
             .execute(&mut *tx)
             .await?;
         }
+        let models = config.models(ai_tool);
         let spec = JobSpec {
             job_id: id,
             pipeline,
@@ -372,9 +375,9 @@ pub async fn create_jobs(
             collection: collection.clone(),
             translate,
             ai: AiSpec {
-                tool: config.ai_tool,
-                model_note: config.ai_model_note.clone(),
-                model_translate: config.ai_model_translate.clone(),
+                tool: ai_tool,
+                model_note: models.note.clone(),
+                model_translate: models.translate.clone(),
                 cli_version: cli_version.to_owned(),
             },
             created: created.clone(),

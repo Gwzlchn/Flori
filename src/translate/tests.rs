@@ -971,104 +971,9 @@ async fn chinese_and_unknown_sources_only_write_meta() {
         assert_eq!(manifest.meta["skipped_reason"], text(reason));
         assert_eq!(manifest.meta["language"], text(language));
         assert_eq!(manifest.meta["translated"], MetaValue::Bool(false));
-        // Only a Chinese video gets punctuation; a Chinese paper is left alone.
-        assert!(!manifest.meta.contains_key("punctuated"));
         assert!(!out.join("translation.md").exists());
         assert!(fx.calls().is_empty());
     }
-}
-
-/// What the fake CLI makes of a segment under FAKE_PUNCTUATE.
-fn fake_punctuated(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join("，") + "。"
-}
-
-#[tokio::test]
-async fn chinese_video_is_punctuated_in_video_frames_layout() {
-    let spoken = fixture_text("lang-spoken-mixed.md");
-    let lines: Vec<&str> = spoken.lines().collect();
-    let edited = format!("{} FAKE_EDIT", lines[1]);
-    let sections = serde_json::json!([
-        {"start_ms": 0, "frames": ["frame-0.jpg"], "text": "大家好 我是 Pacon FAKE_PUNCTUATE"},
-        {"start_ms": 30000, "frames": ["frame-30000.jpg", "frame-41000.jpg"], "text": ""},
-        {"start_ms": 60000, "frames": [], "text": lines[0]},
-        {"start_ms": 90000, "frames": ["frame-90000.jpg"], "text": edited},
-        {"start_ms": 120000, "frames": [], "text": lines[2]},
-        {"start_ms": 150000, "frames": [], "text": lines[3]},
-        {"start_ms": 3_690_000, "frames": [], "text": lines[4]},
-        {"start_ms": 3_720_000, "frames": [], "text": "等的就是这部分复仇出清 太依赖菜单程序"},
-        {"start_ms": 3_750_000, "frames": [], "text": "这一节 FAKE_REWRITE"},
-    ]);
-    let fx = video(&sections, "zh");
-    let (out, result) = translate(&fx).await;
-    result.unwrap();
-    let punctuated = |line: &str| escape_markdown(&fake_punctuated(line));
-    // The edited word goes back and so does the fix that does not sound the same, the fix that
-    // does stays, and the section whose reply is other words keeps its transcribed text.
-    let want = format!(
-        "## 00:00\n\n![](assets/frame-0.jpg)\n\n大家好，我是，Pacon，FAKE\\_PUNCTUATE。\n\n\
-         ## 00:30\n\n![](assets/frame-30000.jpg)\n\n![](assets/frame-41000.jpg)\n\n\
-         ## 01:00\n\n{}\n\n## 01:30\n\n![](assets/frame-90000.jpg)\n\n{}\n\n\
-         ## 02:00\n\n{}\n\n## 02:30\n\n{}\n\n## 1:01:30\n\n{}\n\n\
-         ## 1:02:00\n\n等的就是这部分浮筹出清，太依赖菜单程序。\n\n\
-         ## 1:02:30\n\n这一节 FAKE\\_REWRITE\n",
-        punctuated(lines[0]),
-        punctuated(&edited),
-        punctuated(lines[2]),
-        punctuated(lines[3]),
-        punctuated(lines[4]),
-    );
-    assert_eq!(fs::read_to_string(out.join("transcript.md")).unwrap(), want);
-    let sections: Vec<Section> = serde_json::from_value(sections).unwrap();
-    let mut rendered = sections.clone();
-    for section in rendered.iter_mut().filter(|s| s.has_text()) {
-        section.text = match section.text.as_str() {
-            "等的就是这部分复仇出清 太依赖菜单程序" => {
-                "等的就是这部分浮筹出清，太依赖菜单程序。".to_owned()
-            }
-            "这一节 FAKE_REWRITE" => section.text.clone(),
-            text => fake_punctuated(text),
-        };
-    }
-    assert_eq!(want, crate::video::render_transcript(&rendered));
-    let manifest = pipeline::read_manifest(&out).unwrap();
-    assert_eq!(manifest.files["transcript"], "transcript.md");
-    assert!(manifest.assets.is_empty());
-    assert_eq!(
-        manifest.meta,
-        BTreeMap::from([
-            ("language".to_owned(), text("zh")),
-            ("translated".to_owned(), MetaValue::Bool(false)),
-            ("punctuated".to_owned(), MetaValue::Bool(true)),
-            ("sections".to_owned(), MetaValue::Int(8)),
-            ("kept_original".to_owned(), MetaValue::Int(1)),
-            ("corrected".to_owned(), MetaValue::Int(1)),
-            ("reverted".to_owned(), MetaValue::Int(2)),
-        ])
-    );
-    let calls = fx.calls();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0]["model"], "model-translate");
-    let prompt = calls[0]["prompt"].as_str().unwrap();
-    assert!(prompt.starts_with(builtin(PromptName::Punctuate)));
-    let (_, input) = prompt.rsplit_once(INPUT_MARKER).unwrap();
-    let payload: Payload = serde_json::from_str(input.trim()).unwrap();
-    let sent: Vec<&str> = payload.segments.iter().map(|s| s.text.as_str()).collect();
-    let with_text: Vec<&str> = sections
-        .iter()
-        .filter(|s| s.has_text())
-        .map(|s| s.text.as_str())
-        .collect();
-    assert_eq!(sent, with_text);
-
-    // The checked reply is cached: a retry makes no call and writes the same transcript.
-    let (again, result) = translate(&fx).await;
-    result.unwrap();
-    assert_eq!(fx.calls().len(), 1);
-    assert_eq!(
-        fs::read_to_string(again.join("transcript.md")).unwrap(),
-        want
-    );
 }
 
 /// Text of section `i` in [`long_chinese`]: about 4000 characters, and no two alike, so no chunk
@@ -1085,35 +990,40 @@ fn long_chinese(count: u64) -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn punctuation_chunks_are_smaller_than_translation_chunks() {
-    let fx = video(&long_chinese(2), "zh");
+async fn chinese_video_is_skipped_without_ai_calls() {
+    let sections = serde_json::json!([
+        {"start_ms": 0, "heading": "开场", "frames": [], "text": long_section(0)},
+    ]);
+    let fx = video(&sections, "zh");
     let (out, result) = translate(&fx).await;
     result.unwrap();
-    assert_eq!(meta(&out)["punctuated"], MetaValue::Bool(true));
-    // Two sections fit one translation chunk, but a punctuation chunk holds only one.
-    assert_eq!(fx.calls().len(), 2);
-    let segments: Vec<Segment> = (0..2)
-        .map(|i| protect(&long_section(i), Pipeline::Video))
-        .collect();
-    assert_eq!(chunk(&segments, CHUNK_CHARS).len(), 1);
+    let manifest = pipeline::read_manifest(&out).unwrap();
+    assert!(manifest.files.is_empty());
+    assert_eq!(manifest.meta["skipped_reason"], text("chinese"));
+    assert_eq!(manifest.meta["language"], text("zh"));
+    assert_eq!(manifest.meta["translated"], MetaValue::Bool(false));
+    assert!(fx.calls().is_empty());
 }
 
 #[tokio::test]
 async fn cache_key_includes_the_prompt() {
-    let fx = video(&long_chinese(1), "zh");
-    translate(&fx).await.1.unwrap();
-    assert_eq!(fx.calls().len(), 1);
-    // The same payload under another prompt, such as an edited one, is asked anew.
+    let fx = arxiv(&fixture_text("paper.md"));
     let job = pipeline::read_job(fx.job_dir()).unwrap();
-    let part = [protect(&long_section(0), Pipeline::Video)];
+    let part = [protect(
+        "Hello world sentence for caching.",
+        Pipeline::Arxiv,
+    )];
     let (env, cache) = (with_cache(&fx), cache_dir(&fx));
+    fs::create_dir_all(&cache).unwrap();
     let prompt = builtin(PromptName::Translate);
     ask_chunk(&env, &job, prompt, &cache, &part, "chunk 1/1")
         .await
         .unwrap();
+    assert_eq!(fx.calls().len(), 1);
+    ask_chunk(&env, &job, "different prompt", &cache, &part, "chunk 1/1")
+        .await
+        .unwrap();
     assert_eq!(fx.calls().len(), 2);
-    // What translate sent first: the built-in text is the composed prompt, byte for byte.
-    let prompt = builtin(PromptName::Punctuate);
     ask_chunk(&env, &job, prompt, &cache, &part, "chunk 1/1")
         .await
         .unwrap();
@@ -1143,59 +1053,53 @@ fn instructions_since(fx: &Fixture, from: usize) -> BTreeSet<String> {
 #[tokio::test]
 async fn the_domain_requirement_ends_the_instructions_and_edits_miss_the_cache() {
     let section = "## 领域要求(计算机系统结构)\n\n术语保留英文。\n";
-    let cases = [
-        (PromptName::Translate, PromptName::Punctuate),
-        (PromptName::Punctuate, PromptName::Translate),
-    ];
-    for (name, other) in cases {
-        let fx = match name {
-            PromptName::Punctuate => video(&long_chinese(1), "zh"),
-            _ => arxiv(&fixture_text("paper.md")),
-        };
-        // The other prompt's requirement and override play no part.
-        let mut stored = prompts::Stored::default();
-        stored.domain.insert(other, "不该出现".into());
-        stored.overrides.insert(other, "也不该出现".into());
-        translate_with(&fx, &stored).await.unwrap();
-        let chunks = fx.calls().len();
-        assert!(chunks > 0, "{name}");
-        let sent = |text: String| BTreeSet::from([format!("{text}\n")]);
-        assert_eq!(instructions_since(&fx, 0), sent(builtin(name).into()));
+    let fx = arxiv(&fixture_text("paper.md"));
+    let mut stored = prompts::Stored::default();
+    stored
+        .domain
+        .insert(PromptName::NoteVideo, "不该出现".into());
+    stored
+        .overrides
+        .insert(PromptName::NoteVideo, "也不该出现".into());
+    translate_with(&fx, &stored).await.unwrap();
+    let chunks = fx.calls().len();
+    assert!(chunks > 0);
+    let sent = |text: String| BTreeSet::from([format!("{text}\n")]);
+    assert_eq!(
+        instructions_since(&fx, 0),
+        sent(builtin(PromptName::Translate).into())
+    );
 
-        // A requirement goes after the instructions and before the input; the cache misses.
-        stored.domain.insert(name, "\n术语保留英文。 \n".into());
-        translate_with(&fx, &stored).await.unwrap();
-        assert_eq!(fx.calls().len(), 2 * chunks, "{name}");
-        let want = format!("{}\n{section}", builtin(name));
-        assert_eq!(instructions_since(&fx, chunks), sent(want));
+    stored
+        .domain
+        .insert(PromptName::Translate, "\n术语保留英文。 \n".into());
+    translate_with(&fx, &stored).await.unwrap();
+    assert_eq!(fx.calls().len(), 2 * chunks);
+    let want = format!("{}\n{section}", builtin(PromptName::Translate));
+    assert_eq!(instructions_since(&fx, chunks), sent(want));
 
-        // So does an edited prompt.
-        stored.overrides.insert(name, "改过的提示词".into());
-        translate_with(&fx, &stored).await.unwrap();
-        assert_eq!(fx.calls().len(), 3 * chunks, "{name}");
-        let want = format!("改过的提示词\n\n{section}");
-        assert_eq!(instructions_since(&fx, 2 * chunks), sent(want));
+    stored
+        .overrides
+        .insert(PromptName::Translate, "改过的提示词".into());
+    translate_with(&fx, &stored).await.unwrap();
+    assert_eq!(fx.calls().len(), 3 * chunks);
+    let want = format!("改过的提示词\n\n{section}");
+    assert_eq!(instructions_since(&fx, 2 * chunks), sent(want));
 
-        // The same texts again are answered from the cache.
-        translate_with(&fx, &stored).await.unwrap();
-        assert_eq!(fx.calls().len(), 3 * chunks, "{name}");
-    }
+    translate_with(&fx, &stored).await.unwrap();
+    assert_eq!(fx.calls().len(), 3 * chunks);
 }
 
 #[tokio::test]
-async fn a_chinese_video_past_the_chunk_limit_is_skipped_without_calls() {
-    // A Chinese subtitle does not lift the limit: it is no translation of a Chinese transcript.
+async fn a_chinese_video_past_the_chunk_limit_is_still_skipped_as_chinese() {
     let srt = "1\n00:00:01,000 --> 00:00:05,000\n股市\n";
     for subtitle in [None, Some(srt)] {
         let sections = long_chinese(MAX_CHUNKS as u64 + 1);
         let fx = video_with_subtitle(&sections, "zh", subtitle);
         let out = fx.out_dir("04-translate");
-        // No FLORI_CACHE_DIR: the step must not get that far.
         run_with(fx.job_dir(), &out, &fx.env()).await.unwrap();
         let manifest = pipeline::read_manifest(&out).unwrap();
-        assert_eq!(manifest.meta["skipped_reason"], text("too_long"));
-        assert_eq!(manifest.meta["chunks"], MetaValue::Int(26));
-        assert!(!manifest.meta.contains_key("punctuated"));
+        assert_eq!(manifest.meta["skipped_reason"], text("chinese"));
         assert!(manifest.files.is_empty());
         assert!(fx.calls().is_empty());
     }
@@ -1343,24 +1247,6 @@ async fn a_video_section_failing_twice_shows_its_original_alone() {
 }
 
 #[tokio::test]
-async fn a_chinese_section_failing_twice_is_kept_as_transcribed() {
-    let marked = format!("这里有括号 ⟦ FAKE_UNPLACED {}", long_section(0));
-    let sections = serde_json::json!([{"start_ms": 0, "frames": [], "text": marked}]);
-    let fx = video(&sections, "zh");
-    let (out, result) = translate(&fx).await;
-    result.unwrap();
-    let transcript = fs::read_to_string(out.join("transcript.md")).unwrap();
-    assert_eq!(
-        transcript,
-        format!("## 00:00\n\n{}\n", escape_markdown(&marked))
-    );
-    let meta = meta(&out);
-    assert_eq!(meta["kept_original"], MetaValue::Int(1));
-    assert!(!meta.contains_key("untranslated_blocks"));
-    assert_eq!(fx.calls().len(), 2);
-}
-
-#[tokio::test]
 async fn each_call_of_a_re_ask_is_recorded_and_cached_chunks_make_none() {
     let fx = arxiv(&long_paper(1, Some((1, "FAKE_INVALID_ONCE"))));
     let ai = fx.job_dir().join("ai");
@@ -1428,15 +1314,15 @@ async fn video_transcript_is_bilingual_per_section() {
     let third = "That is why the active parameter count stays at thirteen billion\n\
                  even though the model stores forty seven billion parameters in total.";
     let sections = serde_json::json!([
-        {"start_ms": 0, "frames": ["frame-0.jpg"], "text": first},
-        {"start_ms": 30000, "frames": ["frame-30000.jpg", "frame-41000.jpg"], "text": " "},
-        {"start_ms": 3_690_000, "frames": [], "text": third},
+        {"start_ms": 0, "heading": "Router idea", "frames": [{"file": "frame-0.jpg", "ms": 0, "caption": "Diagram"}], "text": first},
+        {"start_ms": 30000, "heading": "", "frames": [{"file": "frame-30000.jpg", "ms": 30000, "caption": ""}, {"file": "frame-41000.jpg", "ms": 41000, "caption": ""}], "text": " "},
+        {"start_ms": 3_690_000, "heading": "", "frames": [], "text": third},
     ]);
     let fx = video(&sections, "fr");
     let (out, result) = translate(&fx).await;
     result.unwrap();
     let want = format!(
-        "## 00:00\n\n![](assets/frame-0.jpg)\n\n{first}\n\n> [!quote]- 原文\n> {first}\n\n\
+        "## [00:00] Router idea\n\n![Diagram](assets/frame-0.jpg)\n\n{first}\n\n> [!quote]- 原文\n> {first}\n\n\
          ## 00:30\n\n![](assets/frame-30000.jpg)\n\n![](assets/frame-41000.jpg)\n\n\
          ## 1:01:30\n\n{third}\n\n> [!quote]- 原文\n\
          > That is why the active parameter count stays at thirteen billion\n\
@@ -1457,7 +1343,7 @@ async fn video_transcript_is_bilingual_per_section() {
 async fn a_chinese_manual_subtitle_is_the_translation_without_any_ai_call() {
     // Short on purpose: too few letters for detection, which a subtitle translation ignores.
     let sections = serde_json::json!([
-        {"start_ms": 0, "frames": ["frame-0.jpg"], "text": "Imagine a *tiny* robot."},
+        {"start_ms": 0, "frames": [{"file": "frame-0.jpg", "ms": 0, "caption": ""}], "text": "Imagine a *tiny* robot."},
         {"start_ms": 30000, "frames": [], "text": "It reads #include <vector>."},
         {"start_ms": 60000, "frames": [], "text": "Nobody *translated* #this <part>."},
         {"start_ms": 90000, "frames": [], "text": " "},
@@ -1528,7 +1414,7 @@ async fn cues_outside_a_section_with_text_are_dropped() {
     // the last one: none has an original to pair with, and none may shift into a neighbour.
     let sections = serde_json::json!([
         {"start_ms": 30000, "frames": [], "text": "Welcome back."},
-        {"start_ms": 60000, "frames": ["frame-60000.jpg"], "text": ""},
+        {"start_ms": 60000, "frames": [{"file": "frame-60000.jpg", "ms": 60000, "caption": ""}], "text": ""},
         {"start_ms": 120000, "frames": [], "text": "The demo is over."},
         {"start_ms": 150000, "frames": [], "text": "Thanks for watching."},
     ]);
@@ -1548,15 +1434,15 @@ async fn cues_outside_a_section_with_text_are_dropped() {
             section("00:30", Some("欢迎回来。")),
             section("01:00", None),
             section("02:00", Some("演示结束了。")),
-            section("02:30", None),
+            section("02:30", Some("片尾")),
         ]
     );
     assert!(fx.calls().is_empty());
 }
 
 #[tokio::test]
-async fn a_cue_in_a_window_without_a_section_does_not_join_the_previous_one() {
-    // 01:05 falls in 01:00-01:30, where there is no section, right after a section with text.
+async fn a_cue_in_a_semantic_section_joins_that_section() {
+    // 01:05 falls in [00:30, 01:30), so it joins the semantic section starting at 00:30.
     let sections = serde_json::json!([
         {"start_ms": 0, "frames": [], "text": "Hello."},
         {"start_ms": 30000, "frames": [], "text": "The demo starts."},
@@ -1574,7 +1460,7 @@ async fn a_cue_in_a_window_without_a_section_does_not_join_the_previous_one() {
         chinese_by_section(&out),
         [
             section("00:00", "你好。"),
-            section("00:30", "演示开始。"),
+            section("00:30", "演示开始。画面说明"),
             section("01:30", "演示结束了。"),
         ]
     );
@@ -1582,7 +1468,6 @@ async fn a_cue_in_a_window_without_a_section_does_not_join_the_previous_one() {
 
 #[tokio::test]
 async fn a_chinese_subtitle_is_no_translation_of_a_chinese_transcript() {
-    // A Chinese transcript next to a Chinese subtitle (a misreported language) gets punctuation.
     let spoken = fixture_text("lang-spoken-mixed.md");
     let lines: Vec<serde_json::Value> = spoken
         .lines()
@@ -1594,15 +1479,10 @@ async fn a_chinese_subtitle_is_no_translation_of_a_chinese_transcript() {
     let (out, result) = translate(&fx).await;
     result.unwrap();
     let manifest = pipeline::read_manifest(&out).unwrap();
-    assert_eq!(manifest.meta["punctuated"], MetaValue::Bool(true));
     assert_eq!(manifest.meta["translated"], MetaValue::Bool(false));
-    assert!(!manifest.meta.contains_key("translation_source"));
-    assert!(!manifest.meta.contains_key("skipped_reason"));
-    // The fake echoes, so every section keeps its text and the subtitle is nowhere.
-    let transcript = fs::read_to_string(out.join("transcript.md")).unwrap();
-    assert!(!transcript.contains("好的") && !transcript.contains("[!quote]"));
-    assert!(transcript.contains(&escape_markdown(spoken.lines().next().unwrap())));
-    assert_eq!(fx.calls().len(), 1);
+    assert_eq!(manifest.meta["skipped_reason"], text("chinese"));
+    assert!(manifest.files.is_empty());
+    assert!(fx.calls().is_empty());
 }
 
 #[tokio::test]

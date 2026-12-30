@@ -326,7 +326,7 @@ export interface components {
             tool: components["schemas"]["AiTool"];
         };
         /** @enum {string} */
-        AiTool: "claude" | "codex";
+        AiTool: "agy" | "codex" | "claude";
         /** @description Every non-2xx JSON body. */
         ApiError: {
             code: components["schemas"]["ErrorCode"];
@@ -406,6 +406,7 @@ export interface components {
             source_id: string;
         };
         FeedSubmit: {
+            ai_tool?: null | components["schemas"]["AiTool"];
             /** @description 1-20 items. */
             items: components["schemas"]["FeedPick"][];
             translate?: null | components["schemas"]["TranslateMode"];
@@ -489,12 +490,6 @@ export interface components {
             platform: components["schemas"]["Platform"];
             /** @description Date the source was published, `YYYY-MM-DD`. */
             published?: string | null;
-            /**
-             * @description translate adds punctuation to a Chinese transcript instead of translating it, so pages
-             *     name that step 加标点. Set by the job detail, and by the job list where `current_step` is
-             *     translate, the one step name the list shows; false elsewhere.
-             */
-            punctuates: boolean;
             source_id: string;
             status: components["schemas"]["JobStatus"];
             title?: string | null;
@@ -535,38 +530,12 @@ export interface components {
             text: string;
         };
         /**
-         * @description The prompts AI steps send, each a file in prompts/ and in `jobs/<id>/prompts/`. note sends
-         *     note-video or note-arxiv, followed by note-images when images go along; translate sends
-         *     translate, or punctuate for a Chinese video.
+         * @description The prompts AI steps send, each a file in prompts/ and in `jobs/<id>/prompts/`.
+         *     video-transcribe reads the video directly; note sends note-video or note-arxiv, followed by
+         *     note-images when images go along; translate sends translate.
          * @enum {string}
          */
-        PromptName: "note-video" | "note-arxiv" | "note-images" | "translate" | "punctuate";
-        /**
-         * @description From translate's `meta.punctuated`, `meta.sections`, `meta.kept_original`, `meta.corrected`
-         *     and `meta.reverted`. Jobs punctuated before corrections existed report 0 for the last two.
-         */
-        Punctuation: {
-            /**
-             * Format: int32
-             * @description Same-sounding ideographs the AI put in for misheard ones, counted as runs.
-             */
-            corrected: number;
-            /**
-             * Format: int32
-             * @description Sections without the AI's punctuation; they keep the transcribed text.
-             */
-            kept_original: number;
-            /**
-             * Format: int32
-             * @description Other changes of the AI, put back as transcribed, counted as runs.
-             */
-            reverted: number;
-            /**
-             * Format: int32
-             * @description Sections with text sent to the AI.
-             */
-            sections: number;
-        };
+        PromptName: "video-transcribe" | "note-video" | "note-arxiv" | "note-images" | "translate";
         /** @description `url: null` unbinds the feed. */
         SetFeed: {
             url?: string | null;
@@ -602,7 +571,6 @@ export interface components {
                 [key: string]: components["schemas"]["MetaValue"];
             };
             name: components["schemas"]["StepName"];
-            punctuation?: null | components["schemas"]["Punctuation"];
             /** Format: int32 */
             seq: number;
             /** @description `meta.skipped_reason` from the step manifest. */
@@ -615,6 +583,7 @@ export interface components {
         /** @enum {string} */
         StepStatus: "pending" | "running" | "succeeded" | "failed" | "canceled";
         SubmitJob: {
+            ai_tool?: null | components["schemas"]["AiTool"];
             /** Format: int64 */
             collection_id?: number | null;
             /** Format: int64 */
@@ -624,11 +593,10 @@ export interface components {
         };
         /** @description The running instance, read-only. Secrets are reported only as configured or not. */
         SystemInfo: {
-            /**
-             * @description What new jobs get: the configured tool and models and the CLI version probed at start
-             *     (`unknown` when the CLI did not answer).
-             */
+            /** @description Default AI tool and its configured models and probed CLI version. */
             ai: components["schemas"]["AiSpec"];
+            /** @description All supported AI tools with their configured models and probed CLI versions. */
+            ai_tools: components["schemas"]["AiSpec"][];
             /** @description Whether a Bilibili SESSDATA is configured. Says nothing about it still being valid. */
             bili_login: boolean;
             /** Format: int32 */
@@ -653,6 +621,8 @@ export interface components {
             proxy: boolean;
             vault_name: string;
             version: string;
+            /** @description Model used by `video-transcribe` (via `agy`). */
+            video_model: string;
             /**
              * Format: int32
              * @description Submissions a week has to reach.
@@ -660,8 +630,6 @@ export interface components {
             weekly_goal: number;
             /** @description The current week and the three before it, newest first. */
             weeks: components["schemas"]["WeekUse"][];
-            /** @description Last path component of the whisper model directory, e.g. `whisper-base`. */
-            whisper_model: string;
             /** @description Probed at start; `unknown` when yt-dlp did not answer. */
             ytdlp_version: string;
         };

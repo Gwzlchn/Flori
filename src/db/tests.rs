@@ -138,6 +138,7 @@ async fn jobs_are_created_once_per_source_with_steps_and_job_json() {
     let first = create_jobs(
         &db,
         &config,
+        AiTool::Claude,
         "9.9.9",
         domain.id,
         None,
@@ -182,6 +183,7 @@ async fn jobs_are_created_once_per_source_with_steps_and_job_json() {
     let other = create_jobs(
         &db,
         &config,
+        AiTool::Claude,
         "9.9.9",
         domain.id,
         Some(coll.id),
@@ -196,6 +198,7 @@ async fn jobs_are_created_once_per_source_with_steps_and_job_json() {
     let missing = create_jobs(
         &db,
         &config,
+        AiTool::Claude,
         "x",
         domain.id,
         Some(999),
@@ -220,6 +223,7 @@ async fn failed_job_json_write_rolls_back() {
     let err = create_jobs(
         &db,
         &config,
+        AiTool::Claude,
         "x",
         domain.id,
         None,
@@ -310,6 +314,7 @@ async fn queued_job(db: &SqlitePool, dir: &Path) -> i64 {
     create_jobs(
         db,
         &config,
+        AiTool::Claude,
         "x",
         domain.id,
         None,

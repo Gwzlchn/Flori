@@ -127,7 +127,7 @@ pub(super) struct FetchEnv {
     pub(super) tmp_dir: PathBuf,
     pub(super) ytdlp: OsString,
     pub(super) curl: OsString,
-    /// Runs `whisper.py t2s` from `steps_dir`.
+    /// Runs `t2s.py` from `steps_dir`.
     pub(super) python: OsString,
     pub(super) steps_dir: Option<String>,
     /// FLORI_CACHE_DIR. The media downloads here, so the `.part` files of a failed attempt are
@@ -303,7 +303,9 @@ pub(super) async fn fetch_with(job_dir: &Path, out_dir: &Path, env: &FetchEnv) -
         .arg(&url);
     let (status, _) = run_ytdlp(subtitles).await?;
     if !status.success() {
-        eprintln!("video-fetch: subtitle download failed, video-transcribe will use whisper");
+        eprintln!(
+            "video-fetch: subtitle download failed, video-transcribe will read video directly"
+        );
     }
     drop(cookies);
 
@@ -469,9 +471,8 @@ fn clear_cache(cache: &Path, video: &Path) -> io::Result<()> {
 }
 
 /// Converts the Chinese tracks in place and returns the title, both in simplified characters,
-/// with OpenCC through `whisper.py t2s`, the same conversion whisper's Chinese gets. A title is
-/// Chinese when it has ideographs and no kana or hangul; any other title, and a run without
-/// Chinese, needs no Python.
+/// with OpenCC through `t2s.py`. A title is Chinese when it has ideographs and no kana or hangul;
+/// any other title, and a run without Chinese, needs no Python.
 async fn simplified(
     env: &FetchEnv,
     out_dir: &Path,
@@ -496,16 +497,15 @@ async fn simplified(
     let mut python = Command::new(&env.python);
     python
         .arg("-I")
-        .arg(Path::new(steps).join("whisper.py"))
-        .arg("t2s")
+        .arg(Path::new(steps).join("t2s.py"))
         .arg(&input)
         .arg(&output);
-    run_checked(python, "whisper.py t2s").await?;
+    run_checked(python, "t2s.py").await?;
     let converted: Vec<String> = read_json(&output)?;
     fs::remove_file(&input)?;
     fs::remove_file(&output)?;
     if converted.len() != texts.len() {
-        return Err(StepFailure::permanent("whisper.py t2s lost texts"));
+        return Err(StepFailure::permanent("t2s.py lost texts"));
     }
     for (track, text) in tracks.iter().zip(&converted) {
         fs::write(track, text)?;

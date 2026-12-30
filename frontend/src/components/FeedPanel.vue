@@ -1,9 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 
-import { api, failure, feedKindText, jobStatusText, type Schemas } from "../client";
+import { aiToolList, aiToolText, api, failure, feedKindText, jobStatusText, type Schemas } from "../client";
 
-const props = defineProps<{ id: number; domains: Schemas["Domain"][]; collections: Schemas["Collection"][] }>();
+const props = defineProps<{
+  id: number;
+  domains: Schemas["Domain"][];
+  collections: Schemas["Collection"][];
+  defaultTool?: Schemas["AiTool"] | undefined;
+}>();
 const emit = defineEmits<{ changed: [] }>();
 
 const batch = 20;
@@ -13,6 +18,7 @@ const feedUrl = ref(collection.value?.feed?.url ?? "");
 const list = ref<Schemas["FeedList"]>();
 const picked = ref(new Set<string>());
 const translate = ref<Schemas["TranslateMode"]>("auto");
+const aiTool = ref<Schemas["AiTool"] | "">("");
 const busy = ref(false);
 const cooling = ref(false);
 // Shown next to the control that caused it; the item list is long on phones.
@@ -20,6 +26,7 @@ const status = ref<{ at: "bind" | "refresh" | "submit"; text: string; ok: boolea
 let cooldown: number | undefined;
 
 const open = computed(() => list.value?.items.filter((item) => !item.job) ?? []);
+const defaultLabel = computed(() => (props.defaultTool ? `默认(${aiToolText[props.defaultTool]})` : "默认引擎"));
 
 watch(() => collection.value?.feed?.url, (url) => { feedUrl.value = url ?? ""; });
 onBeforeUnmount(() => window.clearTimeout(cooldown));
@@ -79,8 +86,13 @@ async function submit(): Promise<void> {
   const items = open.value.filter((item) => picked.value.has(key(item)))
     .map((item) => ({ platform: item.platform, source_id: item.source_id }));
   start();
+  const body: Schemas["FeedSubmit"] = {
+    items,
+    translate: translate.value,
+    ...(aiTool.value ? { ai_tool: aiTool.value } : {}),
+  };
   const { data, error, response } = await api.POST("/api/collections/{id}/feed/jobs", {
-    params: { path: { id: props.id } }, body: { items, translate: translate.value },
+    params: { path: { id: props.id } }, body,
   }).finally(() => { busy.value = false; });
   if (!data) {
     status.value = { at: "submit", text: failure(error, response), ok: false };
@@ -147,6 +159,10 @@ async function submit(): Promise<void> {
           <select v-model="translate" aria-label="翻译">
             <option value="auto">自动翻译</option>
             <option value="off">不翻译</option>
+          </select>
+          <select v-model="aiTool" aria-label="AI 引擎">
+            <option value="">{{ defaultLabel }}</option>
+            <option v-for="tool in aiToolList" :key="tool" :value="tool">{{ aiToolText[tool] }}</option>
           </select>
           <button type="button" class="btn primary" :disabled="busy || !picked.size" @click="submit">投递所选 {{ picked.size }} 条</button>
         </div>

@@ -14,9 +14,16 @@ mod system;
 mod translate;
 mod video;
 
-use std::{env, path::Path, path::PathBuf, process::ExitCode, sync::Arc};
+use std::{collections::BTreeMap, env, path::Path, path::PathBuf, process::ExitCode, sync::Arc};
 
 use pipeline::{AiTool, StepFailure, StepName};
+
+/// Per-tool model names for note generation and translation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolModels {
+    pub note: String,
+    pub translate: String,
+}
 
 /// Runtime configuration. Environment variables are the only source; see `.env.example`.
 #[derive(Debug, Clone)]
@@ -38,26 +45,56 @@ pub struct Config {
     pub public_url: String,
     pub vault_name: String,
     pub ai_tool: AiTool,
-    pub ai_model_note: String,
-    pub ai_model_translate: String,
+    pub ai_models: BTreeMap<AiTool, ToolModels>,
+    pub agy_model_video: String,
     pub bili_sessdata: Option<String>,
-    pub whisper_model: PathBuf,
     pub claude_oauth_token: Option<String>,
     pub codex_home: Option<PathBuf>,
+}
+
+fn default_models(tool: AiTool) -> (&'static str, &'static str) {
+    match tool {
+        AiTool::Agy => ("gemini-4-carbon-high", "gemini-helium-high"),
+        AiTool::Codex => ("gpt-6.3-astra", "gpt-6-luna"),
+        AiTool::Claude => ("claude-opus-5-5", "claude-sonnet-5-5"),
+    }
 }
 
 impl Config {
     fn from_env() -> Result<Config, String> {
         let data_dir = PathBuf::from(var_or("FLORI_DATA_DIR", "/data"));
-        let ai_tool = match var_or("FLORI_AI_TOOL", "claude").as_str() {
-            "claude" => AiTool::Claude,
-            "codex" => AiTool::Codex,
-            other => {
-                return Err(format!(
-                    "FLORI_AI_TOOL must be claude or codex, got {other:?}"
-                ));
-            }
-        };
+        let ai_tool: AiTool = var_or("FLORI_AI_TOOL", "claude").parse().map_err(|_| {
+            format!(
+                "FLORI_AI_TOOL must be agy, codex or claude, got {:?}",
+                var_or("FLORI_AI_TOOL", "claude")
+            )
+        })?;
+        let mut ai_models = BTreeMap::new();
+        for tool in AiTool::ALL {
+            let prefix = tool.as_str().to_ascii_uppercase();
+            let note_key = format!("FLORI_{prefix}_MODEL_NOTE");
+            let translate_key = format!("FLORI_{prefix}_MODEL_TRANSLATE");
+            let (def_note, def_translate) = default_models(tool);
+            let (note, translate) = if tool == ai_tool {
+                let note = optional(&note_key)
+                    .or_else(|| optional("FLORI_AI_MODEL_NOTE"))
+                    .ok_or_else(|| format!("{note_key} or FLORI_AI_MODEL_NOTE is required"))?;
+                let translate = optional(&translate_key)
+                    .or_else(|| optional("FLORI_AI_MODEL_TRANSLATE"))
+                    .ok_or_else(|| {
+                        format!("{translate_key} or FLORI_AI_MODEL_TRANSLATE is required")
+                    })?;
+                (note, translate)
+            } else {
+                (
+                    var_or(&note_key, def_note),
+                    var_or(&translate_key, def_translate),
+                )
+            };
+            ai_models.insert(tool, ToolModels { note, translate });
+        }
+        let agy_model_video = optional("FLORI_AGY_MODEL_VIDEO")
+            .unwrap_or_else(|| ai_models[&AiTool::Agy].translate.clone());
         Ok(Config {
             listen: var_or("FLORI_LISTEN", "0.0.0.0:8780"),
             web_user: var_or("FLORI_WEB_USER", "flori"),
@@ -72,17 +109,17 @@ impl Config {
                 .to_owned(),
             vault_name: var_or("FLORI_VAULT_NAME", "flori"),
             ai_tool,
-            // Always explicit: without --model the CLI inherits the host user's default.
-            ai_model_note: required("FLORI_AI_MODEL_NOTE")?,
-            ai_model_translate: required("FLORI_AI_MODEL_TRANSLATE")?,
+            ai_models,
+            agy_model_video,
             bili_sessdata: optional("FLORI_BILI_SESSDATA"),
-            whisper_model: optional("FLORI_WHISPER_MODEL")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| data_dir.join("models/whisper-base")),
             claude_oauth_token: optional("CLAUDE_CODE_OAUTH_TOKEN"),
             codex_home: optional("CODEX_HOME").map(PathBuf::from),
             data_dir,
         })
+    }
+
+    pub fn models(&self, tool: AiTool) -> &ToolModels {
+        &self.ai_models[&tool]
     }
 
     /// The proxy of every yt-dlp request to YouTube, the download and the feed listing alike:

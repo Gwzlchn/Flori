@@ -1,21 +1,27 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 
-import { api, failure, type Schemas } from "../client";
+import { aiToolList, aiToolText, api, failure, type Schemas } from "../client";
 
-const props = defineProps<{ domains: Schemas["Domain"][]; collections: Schemas["Collection"][] }>();
+const props = defineProps<{
+  domains: Schemas["Domain"][];
+  collections: Schemas["Collection"][];
+  defaultTool?: Schemas["AiTool"] | undefined;
+}>();
 const emit = defineEmits<{ submitted: [] }>();
 
 const url = ref("");
 const domainId = ref<number>();
 const collectionId = ref<number | null>(null);
 const translate = ref<Schemas["TranslateMode"]>("auto");
+const aiTool = ref<Schemas["AiTool"] | "">("");
 const busy = ref(false);
 const message = ref("");
 const createdId = ref<number>();
 const existingId = ref<number>();
 
 const choices = computed(() => props.collections.filter((item) => item.domain_id === domainId.value));
+const defaultLabel = computed(() => (props.defaultTool ? `默认(${aiToolText[props.defaultTool]})` : "默认引擎"));
 
 watch(() => props.domains, (list) => {
   if (!list.some((item) => item.id === domainId.value)) domainId.value = list[0]?.id;
@@ -29,9 +35,14 @@ async function submit(): Promise<void> {
   message.value = "";
   createdId.value = undefined;
   existingId.value = undefined;
-  const { data, error, response } = await api.POST("/api/jobs", {
-    body: { url: link, domain_id: domainId.value, collection_id: collectionId.value, translate: translate.value },
-  }).finally(() => { busy.value = false; });
+  const body: Schemas["SubmitJob"] = {
+    url: link,
+    domain_id: domainId.value,
+    collection_id: collectionId.value,
+    translate: translate.value,
+    ...(aiTool.value ? { ai_tool: aiTool.value } : {}),
+  };
+  const { data, error, response } = await api.POST("/api/jobs", { body }).finally(() => { busy.value = false; });
   if (data) {
     url.value = "";
     createdId.value = data.id;
@@ -57,6 +68,10 @@ async function submit(): Promise<void> {
       <select v-model="translate" aria-label="翻译">
         <option value="auto">自动翻译</option>
         <option value="off">不翻译</option>
+      </select>
+      <select v-model="aiTool" aria-label="AI 引擎">
+        <option value="">{{ defaultLabel }}</option>
+        <option v-for="tool in aiToolList" :key="tool" :value="tool">{{ aiToolText[tool] }}</option>
       </select>
       <button class="btn primary" :disabled="busy || !url.trim() || domainId === undefined">{{ busy ? "投递中" : "投递" }}</button>
     </div>

@@ -371,20 +371,20 @@ async fn prompts_are_overridden_and_restored() {
     assert_eq!(
         names,
         [
+            "video-transcribe",
             "note-video",
             "note-arxiv",
             "note-images",
             "translate",
-            "punctuate"
         ]
     );
     let builtin = prompts::builtin(PromptName::Translate);
     assert_eq!(
-        list[3],
+        list[4],
         json!({"name": "translate", "label": "翻译", "default_text": builtin, "text": builtin,
                "customized": false})
     );
-    assert_eq!(list[4]["label"], "加标点");
+    assert_eq!(list[0]["label"], "视频转写");
 
     let put = |name: &str, text: Value| app.put_text(format!("/api/prompts/{name}"), text);
     let (status, body) = put(
@@ -397,8 +397,8 @@ async fn prompts_are_overridden_and_restored() {
     assert_eq!(body["customized"], true);
     assert_eq!(body["default_text"], builtin);
     let (_, list) = app.get("/api/prompts").await;
-    assert_eq!(list[3], body);
-    assert_eq!(list[4]["customized"], false);
+    assert_eq!(list[4], body);
+    assert_eq!(list[0]["customized"], false);
     let longest = "长".repeat(prompts::TEXT_CHARS);
     assert_eq!(put("note-video", json!(longest)).await.0, StatusCode::OK);
 
@@ -474,7 +474,7 @@ async fn domain_requirements_are_set_cleared_and_go_with_the_domain() {
     assert_eq!(list.as_array().unwrap().len(), 5);
     let builtin = prompts::builtin(PromptName::NoteVideo);
     assert_eq!(
-        list[0],
+        list[1],
         json!({"name": "note-video", "label": "视频笔记", "text": "", "base": builtin})
     );
 
@@ -506,7 +506,7 @@ async fn domain_requirements_are_set_cleared_and_go_with_the_domain() {
         .iter()
         .map(|p| p["text"].as_str().unwrap())
         .collect();
-    assert_eq!(texts, ["- 讲清流水线冒险。", "", "", longest.as_str(), ""]);
+    assert_eq!(texts, ["", "- 讲清流水线冒险。", "", "", longest.as_str()]);
 
     // Empty text removes the requirement.
     let (status, body) = put(arch, "note-video", json!(" \n ")).await;
@@ -1134,12 +1134,16 @@ async fn detail_merges_manifests_and_builds_the_obsidian_link() {
     assert_eq!(detail["steps"][5]["meta"], meta);
     assert_eq!(detail["steps"][0]["meta"], json!({}));
     assert_eq!(detail["steps"][3]["files"], json!([]));
-    // Only meta.punctuated makes a translate step report punctuation.
-    assert_eq!(detail["steps"][4]["punctuation"], Value::Null);
     assert_eq!(detail["preview_base"], "/api/jobs/1/files/");
     assert_eq!(detail["job_url"], "http://nas.lan:8780/jobs/1");
     assert_eq!(detail["ai"]["tool"], "claude");
-    assert_eq!(detail["ai"]["model_note"], app.state.config.ai_model_note);
+    assert_eq!(
+        detail["ai"]["model_note"],
+        app.state
+            .config
+            .models(crate::pipeline::AiTool::Claude)
+            .note
+    );
     assert_eq!(
         detail["vault_path"],
         "flori/ml/unsorted/2026-11-08-yt-dQw4w9WgXcQ/"
@@ -1225,10 +1229,10 @@ async fn system_reports_the_instance_without_its_secrets() {
             "tool": "claude", "model_note": "model-note", "model_translate": "model-translate",
             "cli_version": "1.0",
         },
+        "video_model": "agy-video",
         "bili_login": false,
         "proxy": true,
         "ytdlp_version": "2026.10.21",
-        "whisper_model": "whisper-base",
         "data_dir": cfg.data_dir.display().to_string(),
         "vault_name": "flori",
         "domains": 1,
@@ -1239,6 +1243,7 @@ async fn system_reports_the_instance_without_its_secrets() {
     for (key, value) in want.as_object().unwrap() {
         assert_eq!(&system[key], value, "{key}");
     }
+    assert_eq!(system["ai_tools"].as_array().unwrap().len(), 3);
     assert!(!system["commit"].as_str().unwrap().is_empty());
     let (free, total) = (&system["disk_free_bytes"], &system["disk_total_bytes"]);
     assert!(free.as_u64().unwrap() <= total.as_u64().unwrap() && total.as_u64().unwrap() > 0);
@@ -1261,6 +1266,7 @@ async fn system_reports_the_instance_without_its_secrets() {
         keys,
         [
             "ai",
+            "ai_tools",
             "bili_login",
             "collections",
             "commit",
@@ -1272,9 +1278,9 @@ async fn system_reports_the_instance_without_its_secrets() {
             "proxy",
             "vault_name",
             "version",
+            "video_model",
             "weekly_goal",
             "weeks",
-            "whisper_model",
             "ytdlp_version",
         ]
     );
@@ -1323,126 +1329,21 @@ async fn system_reports_the_instance_without_its_secrets() {
 }
 
 #[tokio::test]
-async fn a_punctuated_chinese_video_says_so_on_its_translate_step() {
+async fn submit_job_accepts_per_job_ai_tool() {
     let app = app().await;
     let ml = app.domain("ml").await;
-    let counts = [
-        json!({"sections": 62, "kept_original": 1, "corrected": 4, "reverted": 2}),
-        // A job punctuated before corrections existed has no counts for them.
-        json!({"sections": 62, "kept_original": 3}),
-    ];
-    for (id, meta) in (1..).zip(&counts) {
-        let mut meta = meta.clone();
-        meta["language"] = json!("zh");
-        meta["translated"] = json!(false);
-        meta["punctuated"] = json!(true);
-        let manifest = json!({"title": null, "files": {"transcript": "transcript.md"},
-                              "assets": [], "meta": meta});
-        fake(
-            &app.state.config,
-            id,
-            "translate.json",
-            &manifest.to_string(),
-        );
-        app.post(
+    let (status, body) = app
+        .post(
             "/api/jobs",
-            json!({"url": format!("https://youtu.be/dQw4w9WgXc{id}"), "domain_id": ml}),
+            json!({"url": "2401.12345", "domain_id": ml, "ai_tool": "agy"}),
         )
         .await;
-        wait_status(&app.state.db, id, JobStatus::Succeeded).await;
-    }
-    let (_, detail) = app.get("/api/jobs/1").await;
-    let translate = &detail["steps"][4];
-    assert_eq!(translate["name"], "translate");
-    assert_eq!(translate["punctuation"], counts[0]);
-    assert_eq!(translate["skipped_reason"], Value::Null);
-    assert_eq!(detail["steps"][0]["punctuation"], Value::Null);
-    let (_, detail) = app.get("/api/jobs/2").await;
-    assert_eq!(
-        detail["steps"][4]["punctuation"],
-        json!({"sections": 62, "kept_original": 3, "corrected": 0, "reverted": 0})
-    );
-}
-
-#[tokio::test]
-async fn punctuates_names_the_translate_step_of_a_chinese_video() {
-    let app = app().await;
-    let ml = app.domain("ml").await;
-    let cfg = &app.state.config;
-    let manifest = |meta: Value| json!({"title": null, "files": {}, "assets": [], "meta": meta});
-    let spoken = |id, language: &str| {
-        let meta = json!({"language": language});
-        fake(
-            cfg,
-            id,
-            "video-transcribe.json",
-            &manifest(meta).to_string(),
-        );
-    };
-    let translated = |id, meta: Value| fake(cfg, id, "translate.json", &manifest(meta).to_string());
-    // 1 and 2 fail in translate, Chinese and English; 3 is a paper failing there.
-    spoken(1, "zh");
-    spoken(2, "en");
-    for id in 1..=3 {
-        fake(cfg, id, "translate", "20");
-    }
-    // 4 is Chinese but skipped as too long, 5 punctuated, 6 Chinese without translate.
-    spoken(4, "zh");
-    translated(
-        4,
-        json!({"language": "zh", "translated": false, "skipped_reason": "too_long"}),
-    );
-    translated(
-        5,
-        json!({"language": "zh", "translated": false, "punctuated": true}),
-    );
-    spoken(6, "zh");
-    let jobs = [
-        ("https://youtu.be/dQw4w9WgXc1", "auto"),
-        ("https://youtu.be/dQw4w9WgXc2", "auto"),
-        ("2401.12345", "auto"),
-        ("https://youtu.be/dQw4w9WgXc4", "auto"),
-        ("https://youtu.be/dQw4w9WgXc5", "auto"),
-        ("https://youtu.be/dQw4w9WgXc6", "off"),
-    ];
-    for (url, translate) in jobs {
-        let submit = json!({"url": url, "domain_id": ml, "translate": translate});
-        assert_eq!(app.post("/api/jobs", submit).await.0, StatusCode::CREATED);
-    }
-    for id in 1..=3 {
-        wait_status(&app.state.db, id, JobStatus::Failed).await;
-    }
-    for id in 4..=6 {
-        wait_status(&app.state.db, id, JobStatus::Succeeded).await;
-    }
-    let want = [true, false, false, false, true, false];
-    for (id, want) in (1..).zip(want) {
-        let (_, detail) = app.get(&format!("/api/jobs/{id}")).await;
-        assert_eq!(detail["job"]["punctuates"], want, "detail {id}");
-    }
-    // The list only looks where it names translate: the steps that failed there.
-    let (_, list) = app.get("/api/jobs").await;
-    let listed: Vec<(i64, bool)> = list
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|job| {
-            (
-                job["id"].as_i64().unwrap(),
-                job["punctuates"].as_bool().unwrap(),
-            )
-        })
-        .collect();
-    let want = [
-        (6, false),
-        (5, false),
-        (4, false),
-        (3, false),
-        (2, false),
-        (1, true),
-    ];
-    assert_eq!(listed, want);
-    assert_eq!(list[5]["current_step"], "translate");
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_i64().unwrap();
+    let (_, detail) = app.get(&format!("/api/jobs/{id}")).await;
+    assert_eq!(detail["ai"]["tool"], "agy");
+    assert_eq!(detail["ai"]["model_note"], "agy-note");
+    assert_eq!(detail["ai"]["cli_version"], "1.6.6");
 }
 
 #[tokio::test]

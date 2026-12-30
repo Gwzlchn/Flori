@@ -26,7 +26,7 @@ const htmlSource: Record<string, string> = { arxiv: "arXiv 官方 HTML", ar5iv: 
 const translationSource: Record<string, string> = { ai: "AI 翻译", subtitle: "中文人工字幕" };
 
 // A few manifest meta values with Chinese labels; abstract, authors, title and vault_path stay out.
-// skipped_reason, the punctuation counts and untranslated_blocks have their own sentences below the step.
+// skipped_reason and untranslated_blocks have their own sentences below the step.
 function metaChips(meta: Schemas["StepInfo"]["meta"]): string[] {
   const text = (key: string) => { const value = meta[key]; return typeof value === "string" && value ? value : undefined; };
   const number = (key: string) => { const value = meta[key]; return typeof value === "number" ? value : undefined; };
@@ -36,8 +36,14 @@ function metaChips(meta: Schemas["StepInfo"]["meta"]): string[] {
   if (text("uploader")) chips.push(`上传者 ${text("uploader")}`);
   if (text("published")) chips.push(`发布于 ${text("published")}`);
   const origin = text("origin");
-  if (origin === "whisper") chips.push("转写来源 whisper");
+  if (origin === "ai") chips.push("转写来源 AI 视频直读");
+  else if (origin === "ai+subtitle") chips.push("转写来源 AI 视频直读(含参考字幕)");
+  else if (origin === "whisper") chips.push("转写来源 whisper");
   else if (origin === "subtitle") chips.push(`转写来源 ${transcriptSource[text("subtitle_kind") ?? ""] ?? "字幕"}`);
+  const model = text("model");
+  if (model) chips.push(`模型 ${model}`);
+  const windows = number("windows");
+  if (windows !== undefined) chips.push(`${windows} 窗口`);
   const language = text("language");
   const probability = number("language_probability");
   if (language) chips.push(`语言 ${language}${probability === undefined ? "" : ` (${(probability * 100).toFixed(1)}%)`}`);
@@ -57,15 +63,6 @@ function metaChips(meta: Schemas["StepInfo"]["meta"]): string[] {
 function untranslated(step: Schemas["StepInfo"]): number {
   const count = step.meta.untranslated_blocks;
   return typeof count === "number" ? count : 0;
-}
-
-function punctuationText({ sections, kept_original: kept, corrected, reverted }: Schemas["Punctuation"]): string {
-  if (kept >= sections) return `原文是中文,不翻译;AI 的回复都没能用上,${sections} 节全部保留原转写`;
-  let text = "原文是中文,不翻译,由 AI 加了标点";
-  if (corrected > 0) text += `,改了 ${corrected} 处同音错字`;
-  if (reverted > 0) text += `;AI 的其它 ${reverted} 处改动已还原为原转写`;
-  if (kept > 0) text += `;${kept}/${sections} 节未加标点,保留原转写`;
-  return text;
 }
 
 const detail = ref<Schemas["JobDetail"]>();
@@ -275,12 +272,13 @@ onBeforeUnmount(() => {
         <h1>{{ job.title || job.source_id }}</h1>
         <p class="meta">
           #{{ job.id }} · {{ platformText[job.platform] }} · {{ place }} · {{ shortTime(job.created) }}
+          <template v-if="detail.ai"> · {{ detail.ai.tool }}</template>
           · {{ job.translate === "auto" ? "自动翻译" : "不翻译" }} · <a :href="job.url" target="_blank" rel="noopener">原始链接</a>
         </p>
         <p v-if="total > 0 || failedStep" class="meta">
           <template v-if="total > 0">各步共用时 {{ duration(total) }}</template>
           <template v-if="total > 0 && failedStep"> · </template>
-          <span v-if="failedStep" class="danger">{{ failedAt(failedStep.name, job.punctuates) }}</span>
+          <span v-if="failedStep" class="danger">{{ failedAt(failedStep.name) }}</span>
         </p>
         <p v-if="detail.vault_path" class="meta">已发布到 {{ detail.vault_path }}</p>
       </div>
@@ -324,7 +322,7 @@ onBeforeUnmount(() => {
           <ol class="steps">
             <li v-for="{ step, chips, log: stepLog, last, seconds: spent } in rows" :key="step.seq">
               <div class="row">
-                <b class="grow">{{ stepLabel(step.name, job.punctuates) }}</b>
+                <b class="grow">{{ stepLabel(step.name) }}</b>
                 <small v-if="spent !== undefined" class="meta">{{ duration(spent) }}</small>
                 <small v-if="step.attempts > 0" class="meta">尝试 {{ step.attempts }} 次</small>
                 <span v-if="step.exit_code === 30" class="pill state-failed">凭据失效</span>
@@ -332,7 +330,6 @@ onBeforeUnmount(() => {
               </div>
               <p v-if="step.error" class="error">{{ step.error }}</p>
               <p v-if="step.skipped_reason" class="meta">{{ skipText[step.skipped_reason] ?? `已跳过:${step.skipped_reason}` }}</p>
-              <p v-if="step.punctuation" class="meta">{{ punctuationText(step.punctuation) }}</p>
               <p v-if="untranslated(step) > 0" class="meta">{{ untranslated(step) }} 段未译,保留原文</p>
               <div v-if="chips.length" class="chips">
                 <span v-for="chip in chips" :key="chip" class="chip">{{ chip }}</span>

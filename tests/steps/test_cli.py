@@ -10,7 +10,7 @@ STEPS = pathlib.Path(__file__).resolve().parents[2] / "steps"
 
 class CliTest(unittest.TestCase):
     def test_bad_arguments_exit_permanent(self) -> None:
-        for script in ("arxiv.py", "feed.py", "whisper.py"):
+        for script in ("arxiv.py", "feed.py", "t2s.py"):
             with self.subTest(script=script):
                 run = subprocess.run(
                     [sys.executable, "-I", str(STEPS / script), "bogus"],

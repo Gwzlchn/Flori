@@ -1,6 +1,6 @@
-//! claude and codex adapters behind one `complete` call and failure classification. The note
-//! step lives in `note`. The fixed CLI arguments are contract 1 "AI CLI 固定调用" in
-//! docs/contracts.md.
+//! agy, codex and claude adapters behind one `complete` call and `complete_video` for native
+//! video reading via agy. The note step lives in `note`. The fixed CLI arguments are contract 1
+//! "AI CLI 固定调用" in docs/contracts.md.
 
 mod audit;
 mod note;
@@ -10,7 +10,8 @@ use std::{
     fs,
     future::Future,
     io,
-    path::PathBuf,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     sync::atomic::{AtomicU32, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -37,8 +38,12 @@ pub const INPUT_MARKER: &str = "---FLORI-INPUT---";
 const CLAUDE_FLAGS: &str = "--input-format stream-json --output-format stream-json --verbose \
     --max-turns 1 --no-session-persistence --strict-mcp-config --setting-sources project";
 /// Order matters: `--ask-for-approval` belongs to codex itself, the rest to `exec`.
-const CODEX_FLAGS: &str = "--ask-for-approval never exec --strict-config --ignore-user-config \
+/// `--strict-config` is omitted so newer host config fields do not reject shared CODEX_HOME.
+const CODEX_FLAGS: &str = "--ask-for-approval never exec --ignore-user-config \
     --ignore-rules --skip-git-repo-check --sandbox read-only --ephemeral --color never --json";
+/// Headless single-turn flags for `agy`. `--no-server` isolates each run and avoids attaching to
+/// any host daemon; `showHeadlessSessions: false` keeps batch runs out of interactive pickers.
+const AGY_SETTINGS: &str = r#"{"showHeadlessSessions":false}"#;
 /// After SIGTERM on timeout the CLI gets this long before its group is killed.
 const TERM_GRACE: Duration = Duration::from_secs(10);
 
@@ -61,6 +66,12 @@ const AUTH_MARKERS: &[&str] = &[
     "sign in again",
     // Error code on claude's stream-json events.
     "authentication_failed",
+    // agy headless auth errors.
+    "not signed in",
+    "not authenticated",
+    "auth_revoked",
+    "invalid_grant",
+    "agy login",
 ];
 const LIMIT_MARKERS: &[&str] = &[
     "you've hit your",
@@ -72,6 +83,10 @@ const LIMIT_MARKERS: &[&str] = &[
     "429 too many requests",
     "rate limit",
     "rate_limit",
+    "resource_exhausted",
+    "resource exhausted",
+    "quota exceeded",
+    "out of quota",
 ];
 
 /// Environment handed to the AI CLI. The executor already whitelisted the step's environment,
@@ -102,11 +117,10 @@ pub(crate) async fn until_terminated(step: impl Future<Output = StepResult>) -> 
     }
 }
 
-/// One single-turn completion without tools, with optional images (see [`media_type`]). The
-/// prompt goes to stdin and the CLI runs in an empty directory. Failures map to step exits:
-/// credentials 30, rate limit and timeout 10, anything else 20. With FLORI_AI_LOG_DIR every call
-/// that gets as far as starting the CLI leaves its record there, even when the start fails (see
-/// `audit`).
+/// One single-turn completion with optional images (see [`media_type`]). Failures map to step
+/// exits: credentials 30, rate limit and timeout 10, anything else 20. With FLORI_AI_LOG_DIR
+/// every call that gets as far as starting the CLI leaves its record there, even when the start
+/// fails (see `audit`).
 pub async fn complete(
     env: &Env,
     tool: AiTool,
@@ -115,17 +129,45 @@ pub async fn complete(
     images: &[Image],
     timeout: Duration,
 ) -> Result<String, StepFailure> {
+    complete_media(env, tool, model, prompt, images, None, timeout).await
+}
+
+/// Reads a video file natively via `agy`'s `read_file` tool by linking it as `video.mp4` inside
+/// the per-call working directory.
+pub async fn complete_video(
+    env: &Env,
+    model: &str,
+    prompt: &str,
+    video: &Path,
+    timeout: Duration,
+) -> Result<String, StepFailure> {
+    complete_media(env, AiTool::Agy, model, prompt, &[], Some(video), timeout).await
+}
+
+async fn complete_media(
+    env: &Env,
+    tool: AiTool,
+    model: &str,
+    prompt: &str,
+    images: &[Image],
+    video: Option<&Path>,
+    timeout: Duration,
+) -> Result<String, StepFailure> {
     // Without --model the CLI silently uses the host user's default model.
     if model.trim().is_empty() {
         return Err(StepFailure::permanent("AI model is not configured"));
     }
-    let input = match tool {
-        AiTool::Claude => claude_message(prompt, images)?,
-        AiTool::Codex => prompt.to_owned(),
-    };
     let scratch = Scratch::new()?;
     let mut cwd = scratch.0.join("cwd");
     let last_message = scratch.0.join("last-message.md");
+    let (input, logged_media) = match tool {
+        AiTool::Claude => (claude_message(prompt, images)?, images.to_vec()),
+        AiTool::Codex => (prompt.to_owned(), images.to_vec()),
+        AiTool::Agy => {
+            let (msg, media) = agy_message(&cwd, prompt, images, video)?;
+            (msg, media)
+        }
+    };
     let (name, mut cmd) = match tool {
         AiTool::Claude => {
             cwd = claude_cwd(env)?;
@@ -150,22 +192,49 @@ pub async fn complete(
                 .arg("-");
             ("codex", cmd)
         }
+        AiTool::Agy => {
+            let mut cmd = Command::new("agy");
+            cmd.args([
+                "--no-server",
+                "--sandbox",
+                "--dangerously-skip-permissions",
+                "--disable-slash-commands",
+                "--settings",
+                AGY_SETTINGS,
+                "--model",
+                model,
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+            ]);
+            ("agy", cmd)
+        }
     };
     cmd.current_dir(&cwd)
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)));
     // One line per call in job.log, also without FLORI_AI_LOG_DIR.
     eprintln!(
-        "{name} --model {model}: {} prompt chars, {} images",
+        "{name} --model {model}: {} prompt chars, {} images{}",
         prompt.chars().count(),
-        images.len()
+        images.len(),
+        if video.is_some() { ", 1 video" } else { "" },
     );
     let std = cmd.as_std();
     let argv = std::iter::once(std.get_program())
         .chain(std.get_args())
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    let log = audit::CallLog::start(env, tool, model, argv, prompt, images);
+    let log = audit::CallLog::start(
+        env,
+        tool,
+        model,
+        argv,
+        prompt,
+        &logged_media,
+        video.is_some(),
+    );
     let started = Instant::now();
     let run = run_cli(cmd, &input, timeout, TERM_GRACE).await;
     let result = match &run {
@@ -181,6 +250,7 @@ pub async fn complete(
         }) => match tool {
             AiTool::Claude => claude_result(*status, stdout, stderr),
             AiTool::Codex => codex_result(*status, stdout, stderr, &last_message),
+            AiTool::Agy => agy_result(*status, stdout, stderr),
         },
     };
     if let Some(log) = log {
@@ -189,6 +259,108 @@ pub async fn complete(
     let outcome = if result.is_ok() { "ok" } else { "failed" };
     eprintln!("{name} {outcome} after {}s", started.elapsed().as_secs());
     result
+}
+
+/// Links (or copies) each image or video into `cwd` and returns the single NDJSON user event for
+/// `agy --input-format stream-json`.
+fn agy_message(
+    cwd: &Path,
+    prompt: &str,
+    images: &[Image],
+    video: Option<&Path>,
+) -> Result<(String, Vec<Image>), StepFailure> {
+    let mut text = prompt.to_owned();
+    let mut logged = Vec::with_capacity(images.len() + usize::from(video.is_some()));
+    if let Some(video_path) = video {
+        link_or_copy(video_path, &cwd.join("video.mp4"))?;
+        logged.push(Image {
+            file: video_path.to_owned(),
+            shows: video_path.to_owned(),
+        });
+    }
+    if !images.is_empty() {
+        let mut names = Vec::with_capacity(images.len());
+        for (i, image) in images.iter().enumerate() {
+            let head_bytes = fs::read(&image.file)?;
+            let ext = match media_type(&head_bytes) {
+                Some("image/png") => "png",
+                Some("image/jpeg") => "jpg",
+                Some("image/gif") => "gif",
+                Some("image/webp") => "webp",
+                _ => {
+                    return Err(StepFailure::permanent(format!(
+                        "unsupported image {}",
+                        image.file.display()
+                    )));
+                }
+            };
+            let name = format!("img-{}.{ext}", i + 1);
+            link_or_copy(&image.file, &cwd.join(&name))?;
+            names.push(format!("[{}] {name}", i + 1));
+            logged.push(image.clone());
+        }
+        text.push_str(&format!(
+            "\n\n附图文件位于当前工作目录: {}。请先用 read_file 逐个读取这些图片文件再回答,不要修改文件或调用无关工具。\n",
+            names.join(", ")
+        ));
+    }
+    let event = json!({"event": "user", "message": {"content": text}});
+    Ok((format!("{event}\n"), logged))
+}
+
+fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
+    let abs = std::path::absolute(src)?;
+    if symlink(&abs, dst).is_ok() {
+        return Ok(());
+    }
+    fs::copy(&abs, dst)?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct AgyEvent {
+    event: String,
+    result: Option<AgyResult>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AgyResult {
+    status: Option<String>,
+    response: Option<String>,
+    error: Option<String>,
+}
+
+/// Success needs exit 0 and an `event=result` envelope with status=SUCCESS and non-empty response.
+fn agy_result(status: ExitStatus, stdout: &str, stderr: &str) -> Result<String, StepFailure> {
+    let event = stdout
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<AgyEvent>(line).ok())
+        .find(|ev| ev.event == "result");
+    let detail = match event.and_then(|ev| ev.result) {
+        Some(res) => {
+            let st = res.status.unwrap_or_default();
+            let response = res.response.unwrap_or_default();
+            let err = res.error.unwrap_or_default();
+            if status.success() && st == "SUCCESS" && !response.trim().is_empty() {
+                return Ok(response);
+            }
+            format!("status={st} error={err} response={response}")
+        }
+        None => {
+            let mut parts = vec![stderr.trim().to_owned()];
+            for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
+                match serde_json::from_str::<AgyEvent>(line) {
+                    Ok(ev) => parts.extend(ev.error),
+                    Err(_) => parts.push(line.to_owned()),
+                }
+            }
+            parts.retain(|p| !p.is_empty());
+            return Err(classify("agy", status, &parts.join("; ")));
+        }
+    };
+    Err(classify("agy", status, &format!("{detail} {stderr}")))
 }
 
 /// codex writes its reply to the last-message file; stdout only carries events.

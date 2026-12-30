@@ -1,7 +1,8 @@
 //! The three video steps (contract 1 in docs/contracts.md). video-fetch downloads with yt-dlp,
-//! video-transcribe turns a subtitle or whisper output into transcript.json, video-frames picks
-//! keyframes and renders sections.json and transcript.md. Tools run as child processes in the
-//! step's process group, so the executor's timeout and cancel reach them.
+//! video-transcribe reads the video natively via agy to produce semantic sections and planned
+//! keyframes, and video-frames extracts those keyframes into assets/ and renders sections.json
+//! and transcript.md. Tools run as child processes in the step's process group, so the
+//! executor's timeout and cancel reach them.
 
 mod fetch;
 mod frames;
@@ -17,25 +18,46 @@ use tokio::process::Command;
 
 pub use fetch::fetch;
 pub use frames::frames;
-pub(crate) use frames::render_transcript;
 pub(crate) use transcribe::parse_srt;
 pub use transcribe::transcribe;
 
 use crate::pipeline::{StepFailure, StepResult};
 
-/// transcript.json. Segments keep source order; whisper and SRT are both time ordered.
-#[derive(Debug, Serialize, Deserialize)]
+/// One keyframe planned by video-transcribe, refined and extracted by video-frames.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Transcript {
-    language: Option<String>,
-    segments: Vec<Segment>,
+pub(crate) struct PlannedFrame {
+    pub(crate) ms: u64,
+    #[serde(default)]
+    pub(crate) caption: String,
 }
 
+/// One semantic section produced by video-transcribe.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TranscriptSection {
+    pub(crate) start_ms: u64,
+    #[serde(default)]
+    pub(crate) heading: String,
+    pub(crate) paragraphs: Vec<String>,
+    #[serde(default)]
+    pub(crate) keyframes: Vec<PlannedFrame>,
+}
+
+/// transcript.json written by video-transcribe.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Transcript {
+    pub(crate) language: Option<String>,
+    pub(crate) sections: Vec<TranscriptSection>,
+}
+
+/// One subtitle cue parsed from an SRT file.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Segment {
     pub(crate) start_ms: u64,
-    end_ms: u64,
+    pub(crate) end_ms: u64,
     pub(crate) text: String,
 }
 

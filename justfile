@@ -37,13 +37,25 @@ docker_build := "docker build --pull=false --network host --build-arg http_proxy
 
 # Tools image without the application; `step` and `dev` mount host builds into it.
 tools:
-    {{docker_build}} --target tools -t flori-tools:local .
+    #!/usr/bin/env bash
+    set -euo pipefail
+    args=()
+    while IFS= read -r kv; do
+      args+=(--build-arg "$kv")
+    done < <(HTTPS_PROXY={{proxy}} HTTP_PROXY={{proxy}} python3 -I docker/resolve-tools.py)
+    {{docker_build}} "${args[@]}" --target tools -t flori-tools:local .
 
 # Full image: host-built release binary and frontend on top of the tools stage.
 image tag="local":
+    #!/usr/bin/env bash
+    set -euo pipefail
     FLORI_BUILD_COMMIT="$(git rev-parse --short HEAD)" cargo build --release --locked
-    cd frontend && npx vite build
-    {{docker_build}} --target app -t flori:{{tag}} .
+    (cd frontend && npx vite build)
+    args=()
+    while IFS= read -r kv; do
+      args+=(--build-arg "$kv")
+    done < <(HTTPS_PROXY={{proxy}} HTTP_PROXY={{proxy}} python3 -I docker/resolve-tools.py)
+    {{docker_build}} "${args[@]}" --target app -t flori:{{tag}} .
 
 dev_data := env("FLORI_DEV_DATA", "../flori-working/dev/data")
 
@@ -52,7 +64,7 @@ step name job_dir out_dir:
     cargo build
     mkdir -p {{out_dir}} {{job_dir}}/cache/{{name}}
     docker run --rm --network host --user "$(id -u):$(id -g)" \
-      -e FLORI_STEPS_DIR=/app/steps -e FLORI_WHISPER_MODEL=/data/models/whisper-base \
+      -e FLORI_STEPS_DIR=/app/steps \
       -e FLORI_CACHE_DIR="$(realpath {{job_dir}})/cache/{{name}}" \
       -e HTTPS_PROXY={{proxy}} -e HTTP_PROXY={{proxy}} \
       -v "$PWD/target/debug/flori:/usr/local/bin/flori:ro" -v "$PWD/steps:/app/steps:ro" \
@@ -60,8 +72,8 @@ step name job_dir out_dir:
       -v "$(realpath {{job_dir}}):$(realpath {{job_dir}})" -v "$(realpath {{out_dir}}):$(realpath {{out_dir}})" \
       flori-tools:local flori step {{name}} "$(realpath {{job_dir}})" "$(realpath {{out_dir}})"
 
-# Development instance on 8781 with the fake AI CLI. Settings come from dev.env (gitignored).
-# Loopback only: its password is weak and it runs real downloads and whisper.
+# Development instance on 8781 with the fake AI CLIs. Settings come from dev.env (gitignored).
+# Loopback only: its password is weak and it runs real downloads.
 dev:
     cargo build
     cd frontend && npx vite build
@@ -71,7 +83,10 @@ dev:
       -e FLORI_DATA_DIR=/data -e FLORI_LISTEN=127.0.0.1:8781 -e HOME=/tmp \
       -e FLORI_STATIC_DIR=/app/web -e FLORI_STEPS_DIR=/app/steps \
       -v "$PWD/target/debug/flori:/usr/local/bin/flori:ro" -v "$PWD/frontend/dist:/app/web:ro" \
-      -v "$PWD/steps:/app/steps:ro" -v "$PWD/tests/fake/claude:/usr/local/bin/claude:ro" \
+      -v "$PWD/steps:/app/steps:ro" \
+      -v "$PWD/tests/fake/agy:/usr/local/bin/agy:ro" \
+      -v "$PWD/tests/fake/codex:/usr/local/bin/codex:ro" \
+      -v "$PWD/tests/fake/claude:/usr/local/bin/claude:ro" \
       -v "$(realpath {{dev_data}}):/data" \
       flori-tools:local flori serve
 
@@ -87,26 +102,25 @@ up tag="local":
     #!/usr/bin/env bash
     set -euo pipefail
     set -a; . .local/deploy.env; set +a
-    install -d -m 0700 "$FLORI_DATA_DIR" "$FLORI_DATA_DIR/home" "$FLORI_DATA_DIR/home/.claude" "$FLORI_DATA_DIR/vault" "$FLORI_DATA_DIR/models" \
+    install -d -m 0700 "$FLORI_DATA_DIR" "$FLORI_DATA_DIR/home" "$FLORI_DATA_DIR/home/.claude" "$FLORI_DATA_DIR/vault" \
       .local/flori-dav/data .local/flori-dav/config
     test -e "$FLORI_DATA_DIR/home/.claude.json" || install -m 0600 docker/claude.json "$FLORI_DATA_DIR/home/.claude.json"
     FLORI_TAG={{tag}} {{compose}} up -d
 
-# Post-deploy checks that cost nothing, all on this host: going out through the ECS loops back
-# here and domain SNI on the ECS gets reset, so Caddy is reached with --connect-to.
+# Post-deploy checks that cost nothing: loopback ports and the HTTPS gateway.
 smoke:
     #!/usr/bin/env bash
     set -euo pipefail
     set -a; . .local/deploy.env; . .local/secrets.env; set +a
     code() { curl -s --noproxy '*' -o /dev/null -w '%{http_code}' "$@"; }
-    web="https://$DAV_IP:8792"; dav="https://$DAV_IP:8790"
-    to_web="--connect-to $DAV_IP:8792:127.0.0.1:8792"; to_dav="--connect-to $DAV_IP:8790:127.0.0.1:8790"
     curl -fsS --noproxy '*' http://127.0.0.1:8780/api/health; echo
     test "$(code http://127.0.0.1:8780/)" = 401
     test "$(code -u "$FLORI_WEB_USER:$FLORI_WEB_PASSWORD" http://127.0.0.1:8780/)" = 200
-    test "$(code $to_web "$web/")" = 401
-    test "$(code $to_web -u "$FLORI_WEB_USER:$FLORI_WEB_PASSWORD" "$web/")" = 200
-    test "$(code $to_dav -X PROPFIND "$dav/")" = 401
+    test "$(code -X PROPFIND http://127.0.0.1:8790/)" = 401
+    test "$(code "${FLORI_WEB_URL:?}/")" = 401
+    test "$(code -u "$FLORI_WEB_USER:$FLORI_WEB_PASSWORD" "${FLORI_WEB_URL:?}/")" = 200
+    test "$(code -X PROPFIND "${FLORI_DAV_URL:?}/")" = 401
+    test "$(code -u "$DAV_USER:$DAV_PASSWORD" -X PROPFIND -H 'Depth: 0' "${FLORI_DAV_URL:?}/")" = 207
     echo smoke ok
 
 # Cut a release: version in Cargo.toml, tag, image, database copy, then deploy with the new tag.

@@ -1,66 +1,105 @@
-//! video-frames: keyframes by scene cuts and similarity dedup, at most two per 30s section,
-//! sections and transcript.md.
+//! video-frames: extracts the high-information keyframes planned by video-transcribe (refining
+//! each timestamp in +-400ms to skip flat transitions and deduplicating via pHash+SSIM), falls
+//! back to scene-cut scanning if the model picked none, and renders sections.json and
+//! transcript.md.
 
-use std::{collections::BTreeMap, fs, path::Path, process::Stdio};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+    process::Stdio,
+};
 
 use tokio::process::Command;
 
-use super::{Segment, Transcript, exit_failure, push_text, run_checked};
+use super::{PlannedFrame, Transcript, exit_failure, run_checked};
 use crate::pipeline::{
-    Manifest, SECTION_MS, Section, StepFailure, StepName, StepResult, clock, escape_markdown,
-    read_json, step_file, write_json, write_manifest,
+    Frame, Manifest, MetaValue, Section, StepFailure, StepName, StepResult, clean_alt, clock,
+    escape_markdown, prior_step, read_json, step_file, write_json, write_manifest,
 };
 
 pub(super) const THUMB_SIDE: usize = 32;
-/// Decode once at low resolution. select keeps the first frame, scene cuts and one frame per
-/// 15s without a cut; each selected frame leaves a showinfo line and a 32x32 gray thumbnail.
+/// Fallback scan when video-transcribe planned no usable keyframes.
 const SCAN_FILTER: &str = concat!(
     "scale=160:90,",
     "select='isnan(prev_selected_t)+gt(scene,0.3)+gte(t-prev_selected_t,15)',",
     "showinfo,scale=32:32,format=gray",
 );
-/// Bursts of cuts (fades, flashes) keep only their first usable frame.
+/// Sample offsets around a planned timestamp to dodge transition flashes or fades.
+const REFINE_OFFSETS_MS: [i64; 3] = [-400, 0, 400];
 const MIN_GAP_MS: u64 = 2_000;
-/// Frames follow the timeline like master's transcript did: a long video gets more of them, a
-/// section never more than this.
-pub(super) const FRAMES_PER_SECTION: usize = 2;
-/// Near-uniform frames (black, white, fades) carry nothing.
 const FLAT_VARIANCE: f64 = 25.0;
 pub(super) const PHASH_DUPLICATE: u32 = 6;
 pub(super) const PHASH_SIMILAR: u32 = 10;
 pub(super) const SSIM_DUPLICATE: f64 = 0.92;
+const HIGH_RES_SCALE: &str = "scale='min(1600,iw)':-2";
 
 pub async fn frames(job_dir: &Path, out_dir: &Path) -> StepResult {
     let video = step_file(job_dir, StepName::VideoFetch, "video")?;
+    let (_, fetched) = prior_step(job_dir, StepName::VideoFetch)?;
+    let duration_ms = match fetched.meta.get("duration_ms") {
+        Some(MetaValue::Int(ms)) if *ms > 0 => Some(*ms as u64),
+        _ => None,
+    };
     let transcript_json = step_file(job_dir, StepName::VideoTranscribe, "transcript_json")?;
     let transcript: Transcript = read_json(&transcript_json)?;
 
-    let candidates = scan(&video).await?;
     let assets = out_dir.join("assets");
     fs::create_dir(&assets)?;
-    let mut frames = Vec::new();
-    for ms in pick_keyframes(&candidates) {
-        let name = format!("frame-{ms}.jpg");
-        let path = assets.join(&name);
-        let mut ffmpeg = Command::new("ffmpeg");
-        ffmpeg
-            .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-ss"])
-            .arg(format!("{}.{:03}", ms / 1000, ms % 1000))
-            .arg("-i")
-            .arg(&video)
-            .args(["-frames:v", "1", "-q:v", "3", "-y", "-vf"])
-            .arg("scale='min(1280,iw)':-2")
-            .arg(&path);
-        run_checked(ffmpeg, "ffmpeg").await?;
-        if fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
-            frames.push((ms, name));
-        } else {
-            eprintln!("video-frames: no frame decoded at {ms} ms, skipped");
-            let _ = fs::remove_file(&path);
+
+    let mut kept: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut used_ms: BTreeSet<u64> = BTreeSet::new();
+    let mut sections: Vec<Section> = Vec::with_capacity(transcript.sections.len());
+    let mut asset_names: Vec<String> = Vec::new();
+
+    for sec in &transcript.sections {
+        let mut frames = Vec::new();
+        for planned in &sec.keyframes {
+            let Some((best_ms, hash, thumb)) =
+                refine_and_dedup(&video, planned, duration_ms, &kept, &used_ms).await?
+            else {
+                continue;
+            };
+            let file = format!("frame-{best_ms}.jpg");
+            let path = assets.join(&file);
+            if extract_jpeg(&video, best_ms, &path).await? {
+                used_ms.insert(best_ms);
+                kept.push((hash, thumb));
+                asset_names.push(file.clone());
+                frames.push(Frame {
+                    file,
+                    ms: best_ms,
+                    caption: planned.caption.trim().to_owned(),
+                });
+            }
+        }
+        sections.push(Section {
+            start_ms: sec.start_ms,
+            heading: sec.heading.trim().to_owned(),
+            frames,
+            text: sec.paragraphs.join("\n\n"),
+        });
+    }
+
+    // Fallback when the model returned no usable keyframes across the entire video.
+    if asset_names.is_empty() && !sections.is_empty() {
+        eprintln!("video-frames: no planned keyframes extracted, falling back to scene scan");
+        let candidates = scan(&video).await?;
+        let starts: Vec<u64> = sections.iter().map(|s| s.start_ms).collect();
+        for (sec_idx, ms) in pick_fallback_keyframes(&candidates, &starts) {
+            let file = format!("frame-{ms}.jpg");
+            let path = assets.join(&file);
+            if extract_jpeg(&video, ms, &path).await? {
+                asset_names.push(file.clone());
+                sections[sec_idx].frames.push(Frame {
+                    file,
+                    ms,
+                    caption: String::new(),
+                });
+            }
         }
     }
 
-    let sections = build_sections(&transcript.segments, &frames);
     write_json(&out_dir.join("sections.json"), &sections)?;
     fs::write(out_dir.join("transcript.md"), render_transcript(&sections))?;
     let manifest = Manifest {
@@ -69,11 +108,110 @@ pub async fn frames(job_dir: &Path, out_dir: &Path) -> StepResult {
             ("transcript".into(), "transcript.md".into()),
             ("sections".into(), "sections.json".into()),
         ]),
-        assets: frames.into_iter().map(|(_, name)| name).collect(),
+        assets: asset_names,
         meta: BTreeMap::new(),
     };
     write_manifest(out_dir, &manifest)?;
     Ok(())
+}
+
+async fn refine_and_dedup(
+    video: &Path,
+    planned: &PlannedFrame,
+    duration_ms: Option<u64>,
+    kept: &[(u64, Vec<u8>)],
+    used_ms: &BTreeSet<u64>,
+) -> Result<Option<(u64, u64, Vec<u8>)>, StepFailure> {
+    let mut probe_times: Vec<u64> = REFINE_OFFSETS_MS
+        .iter()
+        .map(|offset| {
+            let t = i128::from(planned.ms) + i128::from(*offset);
+            let t = t.max(0) as u64;
+            duration_ms.map_or(t, |d| t.min(d.saturating_sub(50)))
+        })
+        .collect();
+    probe_times.sort_unstable();
+    probe_times.dedup();
+
+    let mut best: Option<(u64, f64, Vec<u8>)> = None;
+    for ms in probe_times {
+        let Some(thumb) = decode_thumb(video, ms).await? else {
+            continue;
+        };
+        let var = variance(&thumb);
+        if var < FLAT_VARIANCE {
+            continue;
+        }
+        let dist = ms.abs_diff(planned.ms);
+        let take = match &best {
+            None => true,
+            Some((prev_ms, prev_var, _)) => {
+                let prev_dist = prev_ms.abs_diff(planned.ms);
+                dist < prev_dist || (dist == prev_dist && var > *prev_var)
+            }
+        };
+        if take {
+            best = Some((ms, var, thumb));
+        }
+    }
+    let Some((best_ms, _, thumb)) = best else {
+        eprintln!(
+            "video-frames: planned frame at {} ms is flat or unreadable, skipped",
+            planned.ms
+        );
+        return Ok(None);
+    };
+    if used_ms.contains(&best_ms) {
+        return Ok(None);
+    }
+    let Some(hash) = perceptual_hash(&thumb) else {
+        return Ok(None);
+    };
+    if is_duplicate(hash, &thumb, kept) {
+        eprintln!("video-frames: planned frame at {best_ms} ms duplicates an earlier frame");
+        return Ok(None);
+    }
+    Ok(Some((best_ms, hash, thumb)))
+}
+
+async fn decode_thumb(video: &Path, ms: u64) -> Result<Option<Vec<u8>>, StepFailure> {
+    let output = Command::new("ffmpeg")
+        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-ss"])
+        .arg(format!("{}.{:03}", ms / 1000, ms % 1000))
+        .arg("-i")
+        .arg(video)
+        .args(["-frames:v", "1", "-vf", "scale=32:32,format=gray"])
+        .args(["-f", "rawvideo", "pipe:1"])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|e| StepFailure::permanent(format!("ffmpeg: {e}")))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    if output.stdout.len() != THUMB_SIDE * THUMB_SIDE {
+        return Ok(None);
+    }
+    Ok(Some(output.stdout))
+}
+
+async fn extract_jpeg(video: &Path, ms: u64, path: &Path) -> Result<bool, StepFailure> {
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg
+        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-ss"])
+        .arg(format!("{}.{:03}", ms / 1000, ms % 1000))
+        .arg("-i")
+        .arg(video)
+        .args(["-frames:v", "1", "-q:v", "2", "-y", "-vf", HIGH_RES_SCALE])
+        .arg(path);
+    run_checked(ffmpeg, "ffmpeg").await?;
+    if fs::metadata(path).is_ok_and(|m| m.len() > 0) {
+        Ok(true)
+    } else {
+        eprintln!("video-frames: no frame decoded at {ms} ms, skipped");
+        let _ = fs::remove_file(path);
+        Ok(false)
+    }
 }
 
 /// Candidate frames as (timestamp ms, 32x32 gray pixels).
@@ -120,57 +258,48 @@ pub(super) fn showinfo_times(stderr: &str) -> Vec<u64> {
         .collect()
 }
 
-/// A frame that passed the filters: time, perceptual hash, thumbnail.
-type Kept<'a> = (u64, u64, &'a [u8]);
-
-/// Flat filter, gap to the last frame, then dedup against every frame kept so far: a close
-/// perceptual hash is a duplicate outright, a moderately close one only when SSIM agrees.
-/// Each 30s section then keeps at most [`FRAMES_PER_SECTION`] of its frames, spread over it,
-/// before the next section is judged, so a slide thinned out here can still return later.
-/// Dropped candidates do not open a gap window, so a black first frame cannot hide the title
-/// card a second later. Candidates come in time order.
-pub(super) fn pick_keyframes(candidates: &[(u64, Vec<u8>)]) -> Vec<u64> {
-    let mut kept: Vec<Kept> = Vec::new();
-    let mut section: Vec<Kept> = Vec::new();
+/// Picks at most one non-flat, non-duplicate frame per semantic section for the fallback scan.
+pub(super) fn pick_fallback_keyframes(
+    candidates: &[(u64, Vec<u8>)],
+    section_starts: &[u64],
+) -> Vec<(usize, u64)> {
+    let mut kept: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut picked: Vec<(usize, u64)> = Vec::new();
+    let mut last_ms: Option<u64> = None;
+    let mut taken_sections: BTreeSet<usize> = BTreeSet::new();
     for (ms, pixels) in candidates {
-        if section
-            .first()
-            .is_some_and(|(first, _, _)| first / SECTION_MS != ms / SECTION_MS)
-        {
-            kept.extend(evenly_bounded(&section, FRAMES_PER_SECTION));
-            section.clear();
-        }
         if variance(pixels) < FLAT_VARIANCE {
             continue;
         }
-        let last = section.last().or(kept.last());
-        if last.is_some_and(|(last, _, _)| ms.saturating_sub(*last) < MIN_GAP_MS) {
+        if last_ms.is_some_and(|last| ms.saturating_sub(last) < MIN_GAP_MS) {
+            continue;
+        }
+        let sec_idx = section_starts
+            .partition_point(|&start| start <= *ms)
+            .saturating_sub(1);
+        if taken_sections.contains(&sec_idx) {
             continue;
         }
         let Some(hash) = perceptual_hash(pixels) else {
             continue;
         };
-        let duplicate = kept.iter().chain(&section).any(|(_, seen_hash, seen)| {
-            let distance = (hash ^ seen_hash).count_ones();
-            distance <= PHASH_DUPLICATE
-                || (distance <= PHASH_SIMILAR && ssim(pixels, seen) >= SSIM_DUPLICATE)
-        });
-        if !duplicate {
-            section.push((*ms, hash, pixels));
+        if is_duplicate(hash, pixels, &kept) {
+            continue;
         }
+        kept.push((hash, pixels.clone()));
+        taken_sections.insert(sec_idx);
+        picked.push((sec_idx, *ms));
+        last_ms = Some(*ms);
     }
-    kept.extend(evenly_bounded(&section, FRAMES_PER_SECTION));
-    kept.into_iter().map(|(ms, _, _)| ms).collect()
+    picked
 }
 
-/// At most `limit` items spread over the whole list, keeping both ends. `limit` is at least 2.
-pub(super) fn evenly_bounded<T: Copy>(items: &[T], limit: usize) -> Vec<T> {
-    if items.len() <= limit {
-        return items.to_vec();
-    }
-    (0..limit)
-        .map(|i| items[i * (items.len() - 1) / (limit - 1)])
-        .collect()
+fn is_duplicate(hash: u64, pixels: &[u8], seen: &[(u64, Vec<u8>)]) -> bool {
+    seen.iter().any(|(seen_hash, seen_pixels)| {
+        let distance = (hash ^ seen_hash).count_ones();
+        distance <= PHASH_DUPLICATE
+            || (distance <= PHASH_SIMILAR && ssim(pixels, seen_pixels) >= SSIM_DUPLICATE)
+    })
 }
 
 fn mean(pixels: &[u8]) -> f64 {
@@ -233,41 +362,31 @@ pub(super) fn perceptual_hash(pixels: &[u8]) -> Option<u64> {
     )
 }
 
-/// 30s sections that have text or frames. A segment belongs to the section of its start.
-pub(super) fn build_sections(segments: &[Segment], frames: &[(u64, String)]) -> Vec<Section> {
-    let mut sections: BTreeMap<u64, Section> = BTreeMap::new();
-    fn section(sections: &mut BTreeMap<u64, Section>, ms: u64) -> &mut Section {
-        let start_ms = ms / SECTION_MS * SECTION_MS;
-        sections.entry(start_ms).or_insert_with(|| Section {
-            start_ms,
-            frames: Vec::new(),
-            text: String::new(),
-        })
-    }
-    for segment in segments {
-        push_text(
-            &mut section(&mut sections, segment.start_ms).text,
-            &segment.text,
-        );
-    }
-    for (ms, name) in frames {
-        section(&mut sections, *ms).frames.push(name.clone());
-    }
-    sections.into_values().collect()
-}
-
-/// `## mm:ss` per section, then its keyframes, then its text. translate writes a Chinese video's
-/// punctuated transcript with it too, so both layouts stay one.
+/// Renders `## [MM:SS] <heading>` (or bare `## MM:SS` without heading), annotated images, and
+/// escaped multi-paragraph prose.
 pub(crate) fn render_transcript(sections: &[Section]) -> String {
     let mut md = String::new();
     for section in sections {
-        md.push_str(&format!("## {}\n\n", clock(section.start_ms)));
-        for frame in &section.frames {
-            md.push_str(&format!("![](assets/{frame})\n\n"));
+        let time = clock(section.start_ms);
+        let heading = section.heading.trim();
+        if heading.is_empty() {
+            md.push_str(&format!("## {time}\n\n"));
+        } else {
+            md.push_str(&format!("## [{time}] {}\n\n", escape_markdown(heading)));
         }
-        if !section.text.is_empty() {
-            md.push_str(&escape_markdown(&section.text));
-            md.push_str("\n\n");
+        for frame in &section.frames {
+            let alt = clean_alt(&frame.caption);
+            md.push_str(&format!("![{alt}](assets/{})\n\n", frame.file));
+        }
+        let body = section.text.trim();
+        if !body.is_empty() {
+            for para in body.split("\n\n") {
+                let para = para.trim();
+                if !para.is_empty() {
+                    md.push_str(&escape_markdown(para));
+                    md.push_str("\n\n");
+                }
+            }
         }
     }
     md.truncate(md.trim_end().len());

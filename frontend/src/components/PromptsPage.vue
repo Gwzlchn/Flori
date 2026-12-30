@@ -81,8 +81,8 @@ async function reset(prompt: Prompt): Promise<void> {
     <section class="card">
       <p class="meta"><a href="/taxonomy">领域与订阅</a> / 提示词</p>
       <h2>提示词</h2>
-      <p class="meta">AI 笔记、翻译与加标点发给模型的指令。保存后开始的步骤用新文本,重试也算;单个领域要多写的要求在领域与订阅页各领域的"领域要求"里。</p>
-      <p class="warn">别改输出格式:翻译与加标点必须回 id 不变的 JSON,笔记配图必须写 img:N,改了步骤会通不过校验。</p>
+      <p class="meta">视频转写、AI 笔记与翻译发给模型的指令。保存后开始的步骤用新文本,重试也算;单个领域要多写的要求在领域与订阅页各领域的"领域要求"里。</p>
+      <p class="warn">别改输出格式:视频转写与翻译必须回固定结构 JSON,笔记配图必须写 img:N,改了步骤会通不过校验。</p>
       <p v-if="message" class="error">{{ message }}</p>
       <p v-else-if="!prompts" class="empty">加载中…</p>
     </section>

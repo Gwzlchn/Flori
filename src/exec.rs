@@ -59,12 +59,20 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 type Fallible<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// `--version` of the external tools, probed once at start: asking again per request would
-/// start a process each time. `unknown` when a tool did not answer; an image update restarts
-/// the server, so the values do not go stale.
+/// start a process each time. `unknown` when a tool did not answer; a restart re-probes host
+/// CLIs so upgrades take effect without rebuilding the image.
 #[derive(Debug, Clone)]
 pub struct Tools {
-    pub cli_version: String,
+    pub cli_versions: BTreeMap<AiTool, String>,
     pub ytdlp_version: String,
+}
+
+impl Tools {
+    pub fn cli_version(&self, tool: AiTool) -> &str {
+        self.cli_versions
+            .get(&tool)
+            .map_or("unknown", String::as_str)
+    }
 }
 
 /// Cheap handle the HTTP layer uses after it commits a state change.
@@ -85,7 +93,6 @@ struct Inner {
     /// Jobs with a live task, and the cancel signal of each.
     running: Mutex<HashMap<i64, watch::Sender<bool>>>,
     global: Semaphore,
-    whisper: Semaphore,
     ai: Semaphore,
 }
 
@@ -115,7 +122,6 @@ impl Inner {
     /// The resource lock comes first, so a step waiting for it holds no global slot.
     async fn permits(&self, resource: Resource) -> Vec<SemaphorePermit<'_>> {
         let own = match resource {
-            Resource::Whisper => Some(&self.whisper),
             Resource::Ai => Some(&self.ai),
             Resource::Net | Resource::Cpu | Resource::Local => None,
         };
@@ -164,18 +170,28 @@ impl Inner {
             ("FLORI_ATTEMPT", attempt.to_string().into()),
         ];
         let proxy = |p: Option<&str>| {
-            p.map(|p| [("HTTPS_PROXY", p.into()), ("HTTP_PROXY", p.into())])
-                .into_iter()
-                .flatten()
+            p.map(|p| {
+                [
+                    ("HTTPS_PROXY", p.into()),
+                    ("HTTP_PROXY", p.into()),
+                    ("NO_PROXY", "localhost,127.0.0.1,::1".into()),
+                    ("no_proxy", "localhost,127.0.0.1,::1".into()),
+                ]
+            })
+            .into_iter()
+            .flatten()
         };
-        // video-fetch runs whisper.py t2s to turn Chinese subtitles and titles into simplified
-        // characters.
+        // video-fetch runs t2s.py to turn Chinese subtitles and titles into simplified characters.
         if name == StepName::VideoFetch {
             env.push(("FLORI_STEPS_DIR", self.steps_dir.clone().into()));
         }
         // Outside the step directory, so it outlives failed attempts and manual retries: the
-        // video download continues its `.part` files, translate skips the chunks it has.
-        if matches!(name, StepName::VideoFetch | StepName::Translate) {
+        // video download continues its `.part` files, video-transcribe and translate skip the
+        // windows or chunks they already have.
+        if matches!(
+            name,
+            StepName::VideoFetch | StepName::VideoTranscribe | StepName::Translate
+        ) {
             let cache = job_dir.join("cache").join(name.as_str());
             fs::create_dir_all(&cache)?;
             env.push(("FLORI_CACHE_DIR", cache.into()));
@@ -191,15 +207,8 @@ impl Inner {
                         .map(|s| ("FLORI_BILI_SESSDATA", s.into())),
                 );
             }
-            StepName::VideoTranscribe => env.extend([
-                (
-                    "FLORI_WHISPER_MODEL",
-                    std::path::absolute(&c.whisper_model)?.into(),
-                ),
-                ("FLORI_STEPS_DIR", self.steps_dir.clone().into()),
-            ]),
             StepName::Publish => env.push(("FLORI_VAULT_DIR", self.data_dir.join("vault").into())),
-            StepName::Note | StepName::Translate => {
+            StepName::VideoTranscribe | StepName::Note | StepName::Translate => {
                 env.extend(proxy(c.proxy.as_deref()));
                 for flag in [
                     "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
@@ -215,6 +224,9 @@ impl Inner {
                 );
                 if job.ai.tool == AiTool::Codex {
                     env.extend(c.codex_home.iter().map(|h| ("CODEX_HOME", h.into())));
+                }
+                if name == StepName::VideoTranscribe {
+                    env.push(("FLORI_VIDEO_MODEL", c.agy_model_video.clone().into()));
                 }
                 // Outside the step directory, so failed attempts keep their calls' records.
                 let ai_log = job_dir.join("ai");
@@ -261,16 +273,19 @@ pub(crate) fn base_env() -> [(&'static str, OsString); 3] {
 }
 
 pub async fn start(db: SqlitePool, config: Arc<Config>) -> Result<ExecHandle, String> {
-    let tool = match config.ai_tool {
-        AiTool::Claude => "claude",
-        AiTool::Codex => "codex",
-    };
-    let (cli_version, ytdlp_version) = tokio::join!(
-        probe_version(Command::new(tool)),
-        probe_version(Command::new("yt-dlp"))
+    let (agy, codex, claude, ytdlp_version) = tokio::join!(
+        probe_version(Command::new("agy")),
+        probe_version(Command::new("codex")),
+        probe_version(Command::new("claude")),
+        probe_version(Command::new("yt-dlp")),
     );
+    let cli_versions = BTreeMap::from([
+        (AiTool::Agy, agy),
+        (AiTool::Codex, codex),
+        (AiTool::Claude, claude),
+    ]);
     let tools = Tools {
-        cli_version,
+        cli_versions,
         ytdlp_version,
     };
     launch(db, config, tools).await
@@ -300,7 +315,6 @@ pub(crate) async fn launch(
         wake: Notify::new(),
         running: Mutex::default(),
         global: Semaphore::new(2),
-        whisper: Semaphore::new(1),
         ai: Semaphore::new(1),
     });
     tokio::spawn(schedule(inner.clone()));
@@ -421,7 +435,10 @@ async fn run_step(
             .append(true)
             .open(job_dir.join("job.log"))?;
         writeln!(log, "== {name} attempt {attempt} ==")?;
-        if matches!(spec.name, StepName::Note | StepName::Translate) {
+        if matches!(
+            spec.name,
+            StepName::VideoTranscribe | StepName::Note | StepName::Translate
+        ) {
             write_prompts(&inner.db, job, job_dir).await?;
         }
         let mut last_err = None;

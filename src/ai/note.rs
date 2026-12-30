@@ -17,7 +17,9 @@ use tokio::{io::AsyncWriteExt, process::Command};
 
 use super::{Env, INPUT_MARKER, Image, Scratch, complete, inherited, media_type, until_terminated};
 use crate::{
-    pipeline::{self, Manifest, Pipeline, PromptName, Section, StepFailure, StepName, StepResult},
+    pipeline::{
+        self, Manifest, Pipeline, PromptName, Section, StepFailure, StepName, StepResult, clean_alt,
+    },
     prompts::{self, Prompt},
 };
 
@@ -89,17 +91,26 @@ pub(crate) async fn note_with(job_dir: &Path, out_dir: &Path, env: &Env) -> Step
                 FIGURE_SIDE,
             )
         }
-        // Sections carry the transcript without image links, with times the note can cite.
+        // Sections carry the semantic transcript with headings, paragraphs and times the note can cite.
         Pipeline::Video => {
             let (dir, _) = pipeline::prior_step(job_dir, StepName::VideoFrames)?;
             let sections = pipeline::read_sections(job_dir)?;
-            let lines: Vec<String> = sections
+            let blocks: Vec<String> = sections
                 .iter()
                 .filter(|s| s.has_text())
-                .map(|s| format!("[{}] {}", pipeline::clock(s.start_ms), s.text.trim()))
+                .map(|s| {
+                    let time = pipeline::clock(s.start_ms);
+                    let heading = s.heading.trim();
+                    let head = if heading.is_empty() {
+                        format!("## [{time}]")
+                    } else {
+                        format!("## [{time}] {heading}")
+                    };
+                    format!("{head}\n{}", s.text.trim())
+                })
                 .collect();
             let frames = video_frames(&sections, &dir.join("assets"));
-            let text = lines.join("\n");
+            let text = blocks.join("\n\n");
             (
                 PromptName::NoteVideo,
                 StepName::VideoFetch,
@@ -159,23 +170,28 @@ pub(crate) async fn note_with(job_dir: &Path, out_dir: &Path, env: &Env) -> Step
     Ok(())
 }
 
-/// Every keyframe in time order, each with its time and the start of its section's text. Frame names carry their time (`frame-<ms>.jpg`).
+/// Every extracted keyframe in time order, labeled with its timestamp, visual caption and
+/// section heading (or start of text).
 fn video_frames(sections: &[Section], dir: &Path) -> Vec<Picture> {
     let mut frames = Vec::new();
     for section in sections {
-        for name in &section.frames {
-            let ms = name
-                .strip_prefix("frame-")
-                .and_then(|rest| rest.split('.').next())
-                .and_then(|ms| ms.parse().ok())
-                .unwrap_or(section.start_ms);
-            if let Some(path) = usable(dir, name) {
-                let text: String = section.text.trim().chars().take(FRAME_TEXT_CHARS).collect();
-                let label = format!("{} {text}", pipeline::clock(ms));
+        let context = if !section.heading.trim().is_empty() {
+            section.heading.trim().to_owned()
+        } else {
+            section.text.trim().chars().take(FRAME_TEXT_CHARS).collect()
+        };
+        for frame in &section.frames {
+            if let Some(path) = usable(dir, &frame.file) {
+                let caption = frame.caption.trim();
+                let label = if caption.is_empty() {
+                    format!("{} {context}", pipeline::clock(frame.ms))
+                } else {
+                    format!("{} {caption} ({context})", pipeline::clock(frame.ms))
+                };
                 frames.push((
-                    ms,
+                    frame.ms,
                     Picture {
-                        basename: name.clone(),
+                        basename: frame.file.clone(),
                         asset: path.clone(),
                         path,
                         label,
@@ -591,17 +607,6 @@ fn image_link(s: &str) -> Option<(&str, &str, usize)> {
     let target_start = close + "](".len();
     let end = target_start + line[target_start..].find(')')?;
     Some((&line[2..close], &line[target_start..end], end + 1))
-}
-
-/// Alt text that cannot end the link early or turn into Obsidian syntax: no brackets, no
-/// backslash, and no `|`, which Obsidian reads as an image size.
-fn clean_alt(alt: &str) -> String {
-    let kept: String = alt
-        .chars()
-        .filter(|c| !matches!(c, '[' | ']' | '\\'))
-        .map(|c| if c == '|' { '/' } else { c })
-        .collect();
-    kept.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
