@@ -266,11 +266,6 @@ function pick(event: MouseEvent): void {
   }
 }
 
-function jump(event: MouseEvent, id: string): void {
-  event.preventDefault();
-  document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
-}
-
 function onScroll(): void {
   showTop.value = window.scrollY > 600;
 }
@@ -326,17 +321,6 @@ watchEffect(() => {
   <details v-if="parts.front" class="frontmatter">
     <summary>属性</summary>
     <pre>{{ parts.front }}</pre>
-  </details>
-  <details v-if="parts.headings.length >= 3" class="toc toc-mobile">
-    <summary>目录 ({{ parts.headings.length }} 节)</summary>
-    <nav aria-label="文章目录">
-      <a
-        v-for="item in parts.headings" :key="item.id" :href="`#${item.id}`"
-        :class="{ sub: item.level === 3 }" @click="jump($event, item.id)"
-      >
-        {{ item.text }}
-      </a>
-    </nav>
   </details>
   <div class="markdown" @click="pick" v-html="parts.html" />
   <dialog ref="dialog" class="lightbox" aria-label="图片预览" @click="onDialogClick" @close="onDialogClose">

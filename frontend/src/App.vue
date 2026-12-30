@@ -19,6 +19,7 @@ type Route =
 const path = ref(location.pathname);
 const ready = ref(false);
 const version = ref("");
+const stickyTitle = ref("");
 const domains = ref<Schemas["Domain"][]>([]);
 const collections = ref<Schemas["Collection"][]>([]);
 const jobs = ref<Schemas["JobSummary"][]>([]);
@@ -88,7 +89,12 @@ async function loadJobs(): Promise<void> {
 
 watch(() => route.value.view, (view) => {
   if (view === "home") void loadJobs();
+  if (view !== "job") stickyTitle.value = "";
 });
+
+function scrollTop(): void {
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
 
 onMounted(async () => {
   window.addEventListener("popstate", popped);
@@ -113,19 +119,27 @@ onBeforeUnmount(() => {
   <div class="shell" @click="follow">
     <header class="topbar">
       <a class="brand" href="/">Flori</a>
-      <nav class="nav">
-        <a href="/" :class="{ on: route.view === 'home' || route.view === 'job' }">笔记</a>
-        <a href="/taxonomy" :class="{ on: taxonomyViews.includes(route.view) }">领域与订阅</a>
-        <a href="/about" :class="{ on: route.view === 'about' }">关于</a>
-      </nav>
-      <small v-if="version" class="meta">v{{ version }}</small>
+      <button
+        v-if="route.view === 'job' && stickyTitle" type="button" class="topbar-title"
+        :title="stickyTitle" @click="scrollTop"
+      >
+        {{ stickyTitle }}
+      </button>
+      <template v-else>
+        <nav class="nav">
+          <a href="/" :class="{ on: route.view === 'home' || route.view === 'job' }">笔记</a>
+          <a href="/taxonomy" :class="{ on: taxonomyViews.includes(route.view) }">领域与订阅</a>
+          <a href="/about" :class="{ on: route.view === 'about' }">关于</a>
+        </nav>
+        <small v-if="version" class="meta">v{{ version }}</small>
+      </template>
     </header>
     <main v-if="ready" class="page">
       <template v-if="route.view === 'home'">
         <SubmitBar :domains :collections :default-tool="systemInfo?.ai.tool" :default-translate-tool="systemInfo?.translate_tool" :default-transcribe-tool="systemInfo?.transcribe_tool" @submitted="loadJobs" />
         <NoteShelf :jobs :domains :collections />
       </template>
-      <JobDetail v-else-if="route.view === 'job'" :id="route.id" :key="route.id" :tab="route.tab" :domains :collections />
+      <JobDetail v-else-if="route.view === 'job'" :id="route.id" :key="route.id" :tab="route.tab" :domains :collections @sticky-title="stickyTitle = $event" />
       <TaxonomyPanel v-else-if="route.view === 'taxonomy'" :domains :collections @changed="loadTaxonomy" />
       <FeedPanel v-else-if="route.view === 'feed'" :id="route.id" :key="route.id" :domains :collections :default-tool="systemInfo?.ai.tool" :default-translate-tool="systemInfo?.translate_tool" :default-transcribe-tool="systemInfo?.transcribe_tool" @changed="loadTaxonomy" />
       <PromptsPage v-else-if="route.view === 'prompts'" />

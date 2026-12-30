@@ -65,6 +65,15 @@ function exactCost(usage: Schemas["AiUsage"]): boolean {
   return usage.cost_usd != null && Math.abs(usage.cost_usd - (usage.estimated_cost_usd ?? 0)) < 1e-6;
 }
 
+function readableUrl(uri: string | null | undefined): string | undefined {
+  if (!uri) return undefined;
+  try {
+    return decodeURIComponent(uri);
+  } catch {
+    return uri;
+  }
+}
+
 function formatOutput(usage: Schemas["AiUsage"]): string {
   return usage.thinking_tokens > 0
     ? `${tokens(usage.output_tokens)} (含 ${tokens(usage.thinking_tokens)})`
@@ -271,7 +280,7 @@ const content = computed((): Row[] => {
     ["备注", text(fetched, "comment")],
     ["网页来源", html ? htmlSource[html] ?? html : undefined],
     ["摘要", text(fetched, "abstract")],
-    ["原始链接", job.url, { href: job.url, newTab: true }],
+    ["原始链接", readableUrl(job.url), { href: job.url, newTab: true }],
   ]);
 });
 
@@ -304,13 +313,13 @@ const processing = computed((): Row[] => {
     ["转写引擎与模型", transcribe || undefined],
     ["AI 调用次数", calls > 0 ? `${calls} 次` : undefined],
     ["vault 路径", props.detail.vault_path ?? undefined],
-    ["Obsidian 链接", props.detail.obsidian_uri ?? undefined, { href: props.detail.obsidian_uri ?? "" }],
+    ["Obsidian 链接", readableUrl(props.detail.obsidian_uri), { href: props.detail.obsidian_uri ?? "" }],
   ]);
 });
 
 const cards = computed(() => [
-  { heading: "内容信息", rows: content.value, files: false },
-  { heading: "处理信息", rows: processing.value, files: true },
+  { heading: "内容信息", rows: content.value },
+  { heading: "处理信息", rows: processing.value },
 ]);
 </script>
 
@@ -330,15 +339,6 @@ const cards = computed(() => [
         </tr>
       </tbody>
     </table>
-    <details v-if="card.files && detail.files.length" class="artifacts">
-      <summary class="meta">产物文件 {{ detail.files.length }} 个</summary>
-      <ul class="files">
-        <li v-for="file in detail.files" :key="file.name">
-          <a :href="fileUrl(detail.preview_base, file.path)" target="_blank" rel="noopener">{{ fileLabel(file.name, stepMeta("translate")) }}</a>
-          <small class="meta">{{ file.path }}</small>
-        </li>
-      </ul>
-    </details>
   </section>
 
   <section v-if="aiSteps.length || detail.ai_usage" class="card stack">
@@ -416,7 +416,7 @@ const cards = computed(() => [
             </span>
             <span v-for="chip in row.chips" :key="chip" class="chip">{{ chip }}</span>
             <a
-              v-for="file in row.step.files" :key="file.path" class="chip chip-link"
+              v-for="file in row.step.files" :key="file.path" class="chip chip-link" :title="file.path"
               :href="fileUrl(detail.preview_base, file.path)" target="_blank" rel="noopener"
             >
               {{ fileLabel(file.name, row.step.name === "translate" ? row.step.meta : undefined) }} ↗
