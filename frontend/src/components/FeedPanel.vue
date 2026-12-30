@@ -230,7 +230,7 @@ async function submit(): Promise<void> {
             <option value="auto">自动翻译</option>
             <option value="off">不翻译</option>
           </select>
-          <button type="button" class="btn compact" :disabled="busy || cooling" @click="sync">
+          <button type="button" class="btn" :disabled="busy || cooling" @click="sync">
             {{ syncBusy ? "检查中…" : "立即检查追更" }}
           </button>
         </div>
@@ -249,9 +249,9 @@ async function submit(): Promise<void> {
       <p v-if="!list" class="empty">点"更新"列出最近 30 条。</p>
       <template v-else>
         <div class="row">
-          <button type="button" class="btn compact" :disabled="!open.length" @click="picked = new Set(open.slice(0, quickPick).map(key))">选最近 {{ quickPick }} 条未投递</button>
-          <button type="button" class="btn compact" :disabled="!open.length" @click="picked = new Set(open.slice(0, batch).map(key))">全选未投递(最多 {{ batch }})</button>
-          <button type="button" class="btn compact" :disabled="!picked.size" @click="picked = new Set()">清空</button>
+          <button type="button" class="btn" :disabled="!open.length" @click="picked = new Set(open.slice(0, quickPick).map(key))">选最近 {{ quickPick }} 条未投递</button>
+          <button type="button" class="btn" :disabled="!open.length" @click="picked = new Set(open.slice(0, batch).map(key))">全选未投递(最多 {{ batch }})</button>
+          <button type="button" class="btn" :disabled="!picked.size" @click="picked = new Set()">清空</button>
           <span class="grow meta">已选 {{ picked.size }} / {{ batch }}</span>
         </div>
         <ul class="feed-items">
@@ -267,7 +267,7 @@ async function submit(): Promise<void> {
           </li>
         </ul>
         <p v-if="!list.items.length" class="empty">来源里没有可投递的条目。</p>
-        <div class="row">
+        <div class="row feed-submit">
           <select v-model="translate" aria-label="翻译">
             <option value="auto">自动翻译</option>
             <option value="off">不翻译</option>

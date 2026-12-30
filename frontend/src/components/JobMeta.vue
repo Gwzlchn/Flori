@@ -1,23 +1,39 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref } from "vue";
 
 import {
-  bytes, cacheHitPercent, duration, fileLabel, fileUrl, jobStatusText, platformText, shortTime, stepLabel, tokens,
-  uncachedInput, usd, type Schemas,
+  bytes, cacheHitPercent, duration, fileLabel, fileUrl, jobStatusText, platformText, seconds, shortTime, stepLabel,
+  stepStatusText, tokens, uncachedInput, usd, type Schemas,
 } from "../client";
 
 const props = defineProps<{
-  detail: Schemas["JobDetail"]; domain: string | undefined; collection: string | undefined; spent: number;
+  detail: Schemas["JobDetail"];
+  log: string;
+  now: number;
+  domain: string | undefined;
+  collection: string | undefined;
+  spent: number;
 }>();
 
 // Every value is shown as plain text; href only takes the links the server built.
 type Row = { label: string; text: string; href?: string; newTab?: boolean; pill?: string };
 
+// The executor opens each attempt's part of job.log with this line (contract 1).
+const LOG_HEADER = /^== (\d{2}-[a-z-]+) attempt \d+ ==$/;
+const skipText: Record<string, string> = { chinese: "原文是中文,不需要翻译", unknown: "无法判断语言,未翻译", too_long: "篇幅过长,未翻译" };
+const callFileText: Record<string, string> = {
+  "prompt.md": "发出的 prompt", "call.json": "调用信息", "out.json": "原始输出", "out.txt": "原始输出", "err.txt": "stderr 末尾",
+};
 const htmlSource: Record<string, string> = { arxiv: "arXiv 官方 HTML", ar5iv: "ar5iv" };
 const translationSource: Record<string, string> = { ai: "AI 翻译", subtitle: "中文人工字幕" };
 const languageText: Record<string, string> = {
   zh: "中文", en: "英语", ja: "日语", ko: "韩语", fr: "法语", de: "德语", es: "西班牙语", ru: "俄语", other: "其它",
 };
+
+// AI call records by job-relative path; null when loading failed. They hold untrusted transcript
+// and model text, so they are only ever shown as plain text. Fetched on every open: a running
+// call's info is completed when it ends.
+const callTexts = ref(new Map<string, string | null>());
 
 type Meta = Schemas["StepInfo"]["meta"];
 
@@ -54,6 +70,112 @@ function formatOutput(usage: Schemas["AiUsage"]): string {
     ? `${tokens(usage.output_tokens)} (含 ${tokens(usage.thinking_tokens)})`
     : tokens(usage.output_tokens);
 }
+
+// A few manifest meta values with Chinese labels; abstract, authors, title and vault_path stay out.
+// skipped_reason and untranslated_blocks have their own sentences below the step.
+function metaChips(meta: Meta): string[] {
+  const chips: string[] = [];
+  const ms = number(meta, "duration_ms");
+  if (ms !== undefined) chips.push(`时长 ${duration(Math.round(ms / 1000))}`);
+  const uploader = text(meta, "uploader");
+  if (uploader) chips.push(`上传者 ${uploader}`);
+  const published = text(meta, "published");
+  if (published) chips.push(`发布于 ${published}`);
+  const origin = text(meta, "origin");
+  const transcribeTool = text(meta, "tool");
+  if (origin === "ai") chips.push(`转写来源 AI 视频直读${transcribeTool ? `(${transcribeTool})` : ""}`);
+  else if (origin === "ai+subtitle") chips.push(`转写来源 AI${transcribeTool ? `(${transcribeTool})` : ""}(含参考字幕)`);
+  const model = text(meta, "model");
+  if (model) chips.push(`模型 ${model}`);
+  const windows = number(meta, "windows");
+  if (windows !== undefined) chips.push(`${windows} 窗口`);
+  const lang = text(meta, "language");
+  if (lang) chips.push(`语言 ${lang}`);
+  const subtitleLang = text(meta, "subtitle_language");
+  if (subtitleLang) chips.push(`字幕语言 ${subtitleLang}`);
+  const version = text(meta, "version");
+  if (version) chips.push(`arXiv 版本 ${version}`);
+  const primaryCategory = text(meta, "primary_category");
+  if (primaryCategory) chips.push(`分类 ${primaryCategory}`);
+  const html = text(meta, "html_source");
+  if (html) chips.push(`网页来源 ${htmlSource[html] ?? html}`);
+  const translation = text(meta, "translation_source");
+  if (translation) chips.push(`译文来源 ${translationSource[translation] ?? translation}`);
+  const chunks = number(meta, "chunks");
+  if (chunks !== undefined) chips.push(`${chunks} 块`);
+  return chips;
+}
+
+// Blocks whose reply failed validation twice; they keep the original text.
+function untranslated(step: Schemas["StepInfo"]): number {
+  const count = step.meta.untranslated_blocks;
+  return typeof count === "number" ? count : 0;
+}
+
+async function openCall(call: Schemas["AiCall"], event: Event): Promise<void> {
+  const base = props.detail.preview_base;
+  if (!(event.target as HTMLDetailsElement).open) return;
+  await Promise.all(call.files.map(async (path) => {
+    try {
+      const response = await fetch(fileUrl(base, path));
+      callTexts.value.set(path, response.ok ? await response.text() : null);
+    } catch {
+      callTexts.value.set(path, null);
+    }
+  }));
+}
+
+function callFileKind(path: string): string {
+  const name = path.split("/").pop() ?? path;
+  const kind = name.slice(name.indexOf(".") + 1);
+  return callFileText[kind] ?? kind;
+}
+
+// The job files a call sent as images, from its call.json; only plain job-relative paths.
+function sentImages(path: string): string[] {
+  const raw = callTexts.value.get(path);
+  if (!path.endsWith(".call.json") || !raw) return [];
+  try {
+    const images: unknown = (JSON.parse(raw) as { images?: unknown }).images;
+    if (!Array.isArray(images)) return [];
+    return images.filter((image): image is string =>
+      typeof image === "string" && !image.startsWith("/") && !image.split("/").includes(".."));
+  } catch {
+    return [];
+  }
+}
+
+// job.log by step directory name (`<nn>-<name>`); all attempts of a step, headers included.
+const stepLogs = computed(() => {
+  const parts = new Map<string, string[]>();
+  let key = "";
+  for (const line of props.log.split("\n")) {
+    key = LOG_HEADER.exec(line)?.[1] ?? key;
+    if (!key) continue;
+    if (!parts.has(key)) parts.set(key, []);
+    parts.get(key)?.push(line);
+  }
+  return new Map([...parts].map(([name, lines]) => [name, lines.join("\n").trimEnd()]));
+});
+
+const stepRows = computed(() => props.detail.steps.map((step) => {
+  const stepLog = stepLogs.value.get(`${String(step.seq).padStart(2, "0")}-${step.name}`) ?? "";
+  const contentLines = stepLog.split("\n").filter((line) => line.trim() && !LOG_HEADER.test(line));
+  return {
+    step,
+    chips: metaChips(step.meta),
+    log: stepLog,
+    logLines: contentLines.length,
+    last: contentLines.at(-1) ?? "",
+    untranslated: untranslated(step),
+    // Pending steps have no start; a step between automatic retries stays running and keeps counting.
+    spent: step.started && (step.finished || step.status === "running")
+      ? seconds(step.started, step.finished, props.now)
+      : undefined,
+  };
+}));
+
+const doneCount = computed(() => stepRows.value.filter((row) => row.step.status === "succeeded").length);
 
 // Rows without a value are left out.
 function rows(entries: [string, string | undefined, Partial<Row>?][]): Row[] {
@@ -193,6 +315,81 @@ const cards = computed(() => [
 </script>
 
 <template>
+  <section class="card">
+    <header class="list-head">
+      <h2>处理步骤</h2>
+      <small class="meta tabular">
+        {{ doneCount }} / {{ stepRows.length }} 步完成<template v-if="spent > 0"> · 共 {{ duration(spent) }}</template>
+      </small>
+    </header>
+    <ol class="step-timeline">
+      <li v-for="row in stepRows" :key="row.step.seq" class="step-node">
+        <div class="step-rail" aria-hidden="true">
+          <span class="step-dot" :class="`state-${row.step.status}`">{{ row.step.seq }}</span>
+        </div>
+        <div class="step-body">
+          <div class="step-top">
+            <b class="step-title">{{ stepLabel(row.step.name) }}</b>
+            <div class="step-badges">
+              <span v-if="row.spent !== undefined" class="meta tabular">{{ duration(row.spent) }}</span>
+              <span v-if="row.step.attempts > 1" class="pill state-queued">重试 {{ row.step.attempts }} 次</span>
+              <span v-if="row.step.exit_code === 30" class="pill state-failed">凭据失效</span>
+              <span class="pill" :class="`state-${row.step.status}`">{{ stepStatusText[row.step.status] }}</span>
+            </div>
+          </div>
+          <p v-if="row.step.error" class="step-alert">{{ row.step.error }}</p>
+          <p v-if="row.step.skipped_reason" class="meta">{{ skipText[row.step.skipped_reason] ?? `已跳过:${row.step.skipped_reason}` }}</p>
+          <p v-if="row.untranslated > 0" class="meta">{{ row.untranslated }} 段未译,保留原文</p>
+          <p v-if="row.step.status === 'running' && row.last" class="meta tail">{{ row.last }}</p>
+          <div v-if="row.step.ai_usage || row.chips.length || row.step.files.length" class="chips">
+            <span v-if="row.step.ai_usage" class="chip chip-ai">
+              AI {{ tokens(row.step.ai_usage.total_tokens) }} · {{ usd(row.step.ai_usage.estimated_cost_usd ?? 0, exactCost(row.step.ai_usage)) }}
+            </span>
+            <span v-for="chip in row.chips" :key="chip" class="chip">{{ chip }}</span>
+            <a
+              v-for="file in row.step.files" :key="file.path" class="chip chip-link"
+              :href="fileUrl(detail.preview_base, file.path)" target="_blank" rel="noopener"
+            >
+              {{ fileLabel(file.name, row.step.name === "translate" ? row.step.meta : undefined) }} ↗
+            </a>
+          </div>
+          <details v-if="row.log" class="step-drawer" :open="row.step.status === 'failed'">
+            <summary>步骤日志 ({{ row.logLines }} 行)</summary>
+            <pre class="log">{{ row.log }}</pre>
+          </details>
+          <details v-if="row.step.ai_calls.length" class="step-drawer">
+            <summary>AI 调用明细 ({{ row.step.ai_calls.length }} 次)</summary>
+            <div class="ai-calls">
+              <details v-for="call in row.step.ai_calls" :key="call.name" class="ai-call" @toggle="openCall(call, $event)">
+                <summary class="meta">
+                  #{{ call.index }}
+                  <template v-if="call.attempt > 1"> · 第 {{ call.attempt }} 次尝试</template>
+                  <template v-if="call.tool && call.model"> · {{ call.tool }}/{{ call.model }}</template>
+                  <template v-if="call.duration_ms != null"> · {{ duration(Math.round(call.duration_ms / 1000)) }}</template>
+                  <template v-if="call.usage"> · {{ tokens(call.usage.total_tokens) }} · {{ usd(call.usage.estimated_cost_usd ?? 0, call.usage.cost_usd != null) }}</template>
+                </summary>
+                <div v-for="path in call.files" :key="path" class="ai-file">
+                  <div class="row">
+                    <small class="meta grow">{{ callFileKind(path) }}</small>
+                    <a class="meta" :href="fileUrl(detail.preview_base, path)" target="_blank" rel="noopener">原文件</a>
+                  </div>
+                  <p v-if="!callTexts.has(path)" class="meta">加载中…</p>
+                  <p v-else-if="callTexts.get(path) === null" class="error">加载失败。</p>
+                  <pre v-else class="log">{{ callTexts.get(path) || "(空)" }}</pre>
+                  <div v-if="sentImages(path).length" class="thumbs">
+                    <a v-for="image in sentImages(path)" :key="image" :href="fileUrl(detail.preview_base, image)" target="_blank" rel="noopener">
+                      <img :src="fileUrl(detail.preview_base, image)" :alt="image" loading="lazy">
+                    </a>
+                  </div>
+                </div>
+              </details>
+            </div>
+          </details>
+        </div>
+      </li>
+    </ol>
+  </section>
+
   <section v-if="aiSteps.length || detail.ai_usage" class="card stack">
     <h2>AI 费用与用量明细</h2>
     <div class="scroll">

@@ -109,10 +109,10 @@ async function remove(kind: "domains" | "collections", id: number, name: string)
             </p>
           </div>
           <div class="row">
-            <button type="button" class="btn compact" :disabled="busy || syncing[sub.collection.id]" @click="sync(sub.collection.id)">
+            <button type="button" class="btn" :disabled="busy || syncing[sub.collection.id]" @click="sync(sub.collection.id)">
               {{ syncing[sub.collection.id] ? "检查中…" : "立即检查" }}
             </button>
-            <a class="btn compact" :href="`/collections/${sub.collection.id}/feed`">管理 / 挑稿件</a>
+            <a class="btn" :href="`/collections/${sub.collection.id}/feed`">管理 / 挑稿件</a>
           </div>
         </li>
       </ul>
@@ -122,7 +122,7 @@ async function remove(kind: "domains" | "collections", id: number, name: string)
       <div>
         <header class="row">
           <h2 class="grow">领域与集合</h2>
-          <a class="btn compact" href="/prompts">提示词</a>
+          <a class="btn" href="/prompts">提示词</a>
         </header>
         <p class="meta">名字就是 Obsidian 里的文件夹名,领域名也是笔记的标签;可以用中文,建好后不能改名;领域下还有集合或任务、集合下还有任务时不能删除。每个领域可以在"领域要求"里给提示词追加要求。</p>
       </div>
@@ -135,14 +135,14 @@ async function remove(kind: "domains" | "collections", id: number, name: string)
       <article v-for="domain in domains" :key="domain.id" class="domain">
         <header class="row">
           <h3 class="grow">{{ domain.name }}</h3>
-          <a class="btn compact" :href="`/domains/${domain.id}/prompts`">领域要求</a>
-          <button type="button" class="btn compact danger-outline" :disabled="busy" @click="remove('domains', domain.id, domain.name)">删除领域</button>
+          <a class="btn" :href="`/domains/${domain.id}/prompts`">领域要求</a>
+          <button type="button" class="btn danger-outline" :disabled="busy" @click="remove('domains', domain.id, domain.name)">删除领域</button>
         </header>
         <ul class="collections">
           <li v-for="item in props.collections.filter((c) => c.domain_id === domain.id)" :key="item.id" class="row">
             <span class="grow">{{ item.name }}</span>
-            <a class="btn compact" :href="`/collections/${item.id}/feed`">{{ item.feed ? feedKindText[item.feed.kind] : "绑定订阅" }}</a>
-            <button type="button" class="btn compact danger-outline" :disabled="busy" @click="remove('collections', item.id, item.name)">删除</button>
+            <a class="btn" :href="`/collections/${item.id}/feed`">{{ item.feed ? feedKindText[item.feed.kind] : "绑定订阅" }}</a>
+            <button type="button" class="btn danger-outline" :disabled="busy" @click="remove('collections', item.id, item.name)">删除</button>
           </li>
         </ul>
         <form class="row" @submit.prevent="addCollection(domain.id)">
