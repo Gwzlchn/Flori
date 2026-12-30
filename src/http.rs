@@ -678,7 +678,7 @@ pub async fn list_feed(
     let mut list = match run_feed(&s.config, feed.kind, &feed.url, limit).await {
         Ok(list) => list,
         Err(err) => {
-            let _ = db::record_feed_error(&s.db, id, &db::now(), &err.message).await;
+            let _ = db::record_feed_error(&s.db, id, &feed.url, &db::now(), &err.message).await;
             return Err(err.into());
         }
     };
@@ -689,7 +689,7 @@ pub async fn list_feed(
     } else {
         None
     };
-    let _ = db::record_feed_ok(&s.db, id, &db::now(), seed.as_deref()).await;
+    let _ = db::record_feed_ok(&s.db, id, &feed.url, &db::now(), seed.as_deref()).await;
     // Every job is read; a personal library is small enough for that.
     let jobs = db::list_jobs(&s.db, u32::MAX).await?;
     for item in &mut list.items {
@@ -753,13 +753,23 @@ async fn sync_collection_feed(
     let list = match run_feed(config, feed.kind, &feed.url, FEED_SYNC_LIMIT).await {
         Ok(list) => list,
         Err(err) => {
-            let _ = db::record_feed_error(db, collection.id, &db::now(), &err.message).await;
+            let _ =
+                db::record_feed_error(db, collection.id, &feed.url, &db::now(), &err.message).await;
             return Err(err.into());
         }
     };
+    // Guard against a mid-fetch URL change or unbind before seeding or enqueuing jobs.
+    let current = db::get_collection(db, collection.id)
+        .await?
+        .ok_or_else(|| not_found("collection"))?;
+    if current.feed.as_ref().map(|f| f.url.as_str()) != Some(feed.url.as_str()) {
+        return Err(conflict("collection feed changed during sync").into());
+    }
     let Some(seen) = db::get_feed_baseline(db, collection.id).await? else {
         let baseline = db::dedupe_baseline(list.items.iter().map(|i| i.source_id.clone()));
-        db::record_feed_ok(db, collection.id, &db::now(), Some(&baseline)).await?;
+        if !db::record_feed_ok(db, collection.id, &feed.url, &db::now(), Some(&baseline)).await? {
+            return Err(conflict("collection feed changed during sync").into());
+        }
         let updated = db::get_collection(db, collection.id)
             .await?
             .ok_or_else(|| not_found("collection"))?;
@@ -832,7 +842,14 @@ async fn sync_collection_feed(
         let newest_first: Vec<String> = new_ids.into_iter().rev().collect();
         Some(db::merge_baseline(&seen, &newest_first))
     };
-    db::record_feed_ok(db, collection.id, &db::now(), next_baseline.as_deref()).await?;
+    db::record_feed_ok(
+        db,
+        collection.id,
+        &feed.url,
+        &db::now(),
+        next_baseline.as_deref(),
+    )
+    .await?;
     let updated = db::get_collection(db, collection.id)
         .await?
         .ok_or_else(|| not_found("collection"))?;

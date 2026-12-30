@@ -329,48 +329,58 @@ pub async fn get_feed_baseline(db: &SqlitePool, id: i64) -> sqlx::Result<Option<
 pub async fn record_feed_error(
     db: &SqlitePool,
     id: i64,
+    expected_url: &str,
     checked: &str,
     error: &str,
-) -> sqlx::Result<()> {
-    sqlx::query("UPDATE collections SET feed_checked = ?, feed_error = ? WHERE id = ?")
-        .bind(checked)
-        .bind(error)
-        .bind(id)
-        .execute(db)
-        .await?;
-    Ok(())
+) -> sqlx::Result<bool> {
+    let done = sqlx::query(
+        "UPDATE collections SET feed_checked = ?, feed_error = ? WHERE id = ? AND feed_url = ?",
+    )
+    .bind(checked)
+    .bind(error)
+    .bind(id)
+    .bind(expected_url)
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected() == 1)
 }
 
 pub async fn record_feed_ok(
     db: &SqlitePool,
     id: i64,
+    expected_url: &str,
     checked: &str,
     baseline: Option<&[String]>,
-) -> sqlx::Result<()> {
-    match baseline {
+) -> sqlx::Result<bool> {
+    let done = match baseline {
         Some(ids) => {
             let capped = dedupe_baseline(ids.iter().cloned());
             let json =
                 serde_json::to_string(&capped).map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
             sqlx::query(
                 "UPDATE collections SET feed_checked = ?, feed_error = NULL, feed_baseline = ? \
-                 WHERE id = ?",
+                 WHERE id = ? AND feed_url = ?",
             )
             .bind(checked)
             .bind(json)
             .bind(id)
+            .bind(expected_url)
             .execute(db)
-            .await?;
+            .await?
         }
         None => {
-            sqlx::query("UPDATE collections SET feed_checked = ?, feed_error = NULL WHERE id = ?")
-                .bind(checked)
-                .bind(id)
-                .execute(db)
-                .await?;
+            sqlx::query(
+                "UPDATE collections SET feed_checked = ?, feed_error = NULL \
+                 WHERE id = ? AND feed_url = ?",
+            )
+            .bind(checked)
+            .bind(id)
+            .bind(expected_url)
+            .execute(db)
+            .await?
         }
-    }
-    Ok(())
+    };
+    Ok(done.rows_affected() == 1)
 }
 
 #[derive(sqlx::FromRow)]
