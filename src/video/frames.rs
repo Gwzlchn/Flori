@@ -35,6 +35,10 @@ pub(super) const SSIM_DUPLICATE: f64 = 0.92;
 const HIGH_RES_SCALE: &str = "scale='min(1600,iw)':-2";
 
 pub async fn frames(job_dir: &Path, out_dir: &Path) -> StepResult {
+    frames_with(job_dir, out_dir, Path::new("ffmpeg")).await
+}
+
+pub(super) async fn frames_with(job_dir: &Path, out_dir: &Path, ffmpeg: &Path) -> StepResult {
     let video = step_file(job_dir, StepName::VideoFetch, "video")?;
     let (_, fetched) = prior_step(job_dir, StepName::VideoFetch)?;
     let duration_ms = match fetched.meta.get("duration_ms") {
@@ -58,13 +62,13 @@ pub async fn frames(job_dir: &Path, out_dir: &Path) -> StepResult {
         let mut frames = Vec::new();
         for planned in &sec.keyframes {
             let Some((best_ms, hash, thumb)) =
-                refine_and_dedup(&video, planned, duration_ms, &kept, &used_ms).await?
+                refine_and_dedup(ffmpeg, &video, planned, duration_ms, &kept, &used_ms).await?
             else {
                 continue;
             };
             let file = format!("frame-{best_ms}.jpg");
             let path = assets.join(&file);
-            if extract_jpeg(&video, best_ms, &path).await? {
+            if extract_jpeg(ffmpeg, &video, best_ms, &path).await? {
                 used_ms.insert(best_ms);
                 kept.push((hash, thumb));
                 asset_names.push(file.clone());
@@ -86,12 +90,12 @@ pub async fn frames(job_dir: &Path, out_dir: &Path) -> StepResult {
     // Fallback when the model returned no usable keyframes and vision was not confirmed complete.
     if asset_names.is_empty() && !sections.is_empty() && !vision_complete {
         eprintln!("video-frames: no planned keyframes extracted, falling back to scene scan");
-        let candidates = scan(&video).await?;
+        let candidates = scan(ffmpeg, &video).await?;
         let starts: Vec<u64> = sections.iter().map(|s| s.start_ms).collect();
         for (sec_idx, ms) in pick_fallback_keyframes(&candidates, &starts) {
             let file = format!("frame-{ms}.jpg");
             let path = assets.join(&file);
-            if extract_jpeg(&video, ms, &path).await? {
+            if extract_jpeg(ffmpeg, &video, ms, &path).await? {
                 asset_names.push(file.clone());
                 sections[sec_idx].frames.push(Frame {
                     file,
@@ -120,6 +124,7 @@ pub async fn frames(job_dir: &Path, out_dir: &Path) -> StepResult {
 }
 
 async fn refine_and_dedup(
+    ffmpeg: &Path,
     video: &Path,
     planned: &PlannedFrame,
     duration_ms: Option<u64>,
@@ -139,7 +144,7 @@ async fn refine_and_dedup(
 
     let mut best: Option<(u64, f64, Vec<u8>)> = None;
     for ms in probe_times {
-        let Some(thumb) = decode_thumb(video, ms).await? else {
+        let Some(thumb) = decode_thumb(ffmpeg, video, ms).await? else {
             continue;
         };
         let var = variance(&thumb);
@@ -178,8 +183,12 @@ async fn refine_and_dedup(
     Ok(Some((best_ms, hash, thumb)))
 }
 
-async fn decode_thumb(video: &Path, ms: u64) -> Result<Option<Vec<u8>>, StepFailure> {
-    let output = Command::new("ffmpeg")
+async fn decode_thumb(
+    ffmpeg: &Path,
+    video: &Path,
+    ms: u64,
+) -> Result<Option<Vec<u8>>, StepFailure> {
+    let output = Command::new(ffmpeg)
         .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-ss"])
         .arg(format!("{}.{:03}", ms / 1000, ms % 1000))
         .arg("-i")
@@ -199,16 +208,20 @@ async fn decode_thumb(video: &Path, ms: u64) -> Result<Option<Vec<u8>>, StepFail
     Ok(Some(output.stdout))
 }
 
-async fn extract_jpeg(video: &Path, ms: u64, path: &Path) -> Result<bool, StepFailure> {
-    let mut ffmpeg = Command::new("ffmpeg");
-    ffmpeg
-        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-ss"])
+async fn extract_jpeg(
+    ffmpeg: &Path,
+    video: &Path,
+    ms: u64,
+    path: &Path,
+) -> Result<bool, StepFailure> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-ss"])
         .arg(format!("{}.{:03}", ms / 1000, ms % 1000))
         .arg("-i")
         .arg(video)
         .args(["-frames:v", "1", "-q:v", "2", "-y", "-vf", HIGH_RES_SCALE])
         .arg(path);
-    run_checked(ffmpeg, "ffmpeg").await?;
+    run_checked(cmd, "ffmpeg").await?;
     if fs::metadata(path).is_ok_and(|m| m.len() > 0) {
         Ok(true)
     } else {
@@ -219,8 +232,8 @@ async fn extract_jpeg(video: &Path, ms: u64, path: &Path) -> Result<bool, StepFa
 }
 
 /// Candidate frames as (timestamp ms, 32x32 gray pixels).
-async fn scan(video: &Path) -> Result<Vec<(u64, Vec<u8>)>, StepFailure> {
-    let output = Command::new("ffmpeg")
+async fn scan(ffmpeg: &Path, video: &Path) -> Result<Vec<(u64, Vec<u8>)>, StepFailure> {
+    let output = Command::new(ffmpeg)
         .args(["-hide_banner", "-nostdin", "-nostats"])
         .args(["-loglevel", "info", "-i"])
         .arg(video)

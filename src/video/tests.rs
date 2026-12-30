@@ -1645,6 +1645,34 @@ async fn slice_window_clip_retries_with_tighter_encode_when_oversized() {
 
 #[tokio::test]
 async fn frames_skip_fallback_scan_only_when_vision_is_true() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = tempfile::tempdir().unwrap();
+    let ffmpeg = bin.path().join("ffmpeg");
+    let log = bin.path().join("ffmpeg.log");
+    fs::write(
+        &ffmpeg,
+        format!(
+            concat!(
+                "#!/usr/bin/env python3\n",
+                "import sys\n",
+                "args = sys.argv[1:]\n",
+                "with open({log:?}, 'a') as f:\n",
+                "    f.write(' '.join(args) + '\\n')\n",
+                "if args[-1] == 'pipe:1':\n",
+                "    sys.stderr.write('[Parsed_showinfo_1 @ 0x0] n:0 pts:0 pts_time:0.500\\n')\n",
+                "    sys.stdout.buffer.write(b'\\x10' * 512 + b'\\xf0' * 512)\n",
+                "else:\n",
+                "    with open(args[-1], 'wb') as out:\n",
+                "        out.write(b'\\xff\\xd8\\xff\\xd9')\n",
+            ),
+            log = log.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ffmpeg, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ffmpeg = &ffmpeg;
     let run_case = |vision: Option<bool>| async move {
         let job = tempfile::tempdir().unwrap();
         fs::write(
@@ -1689,7 +1717,7 @@ async fn frames_skip_fallback_scan_only_when_vision_is_true() {
 
         let out = job.path().join("steps/03-video-frames.tmp");
         fs::create_dir(&out).unwrap();
-        frames(job.path(), &out).await.unwrap();
+        frames_with(job.path(), &out, ffmpeg).await.unwrap();
         pipeline::read_manifest(&out).unwrap()
     };
 
@@ -1699,18 +1727,16 @@ async fn frames_skip_fallback_scan_only_when_vision_is_true() {
         "expected no fallback assets when vision=true, got {:?}",
         with_vision.assets
     );
+    assert!(!log.exists(), "vision=true must not invoke ffmpeg");
 
     let without_vision = run_case(Some(false)).await;
-    assert!(
-        !without_vision.assets.is_empty(),
-        "expected fallback scan assets when vision=false"
-    );
+    assert_eq!(without_vision.assets, vec!["frame-500.jpg"]);
 
     let missing_vision = run_case(None).await;
-    assert!(
-        !missing_vision.assets.is_empty(),
-        "expected fallback scan assets when vision is missing"
-    );
+    assert_eq!(missing_vision.assets, vec!["frame-500.jpg"]);
+
+    let calls = fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.lines().count(), 4, "{calls}");
 }
 
 #[tokio::test]
