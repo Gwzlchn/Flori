@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import {
   api, duration, failedAt, failure, fileLabel, fileText, fileUrl, isActive, jobStatusText, platformText, seconds, shortTime,
@@ -7,6 +7,12 @@ import {
 } from "../client";
 import JobMeta from "./JobMeta.vue";
 import MarkdownView from "./MarkdownView.vue";
+
+interface HeadingItem {
+  id: string;
+  level: 2 | 3;
+  text: string;
+}
 
 // `tab` is the path segment after /jobs/<id>/: a logical .md file name or "meta"; empty or
 // unknown shows the note. App keeps this component mounted while only the tab changes.
@@ -25,6 +31,9 @@ const log = ref("");
 const player = ref<HTMLVideoElement>();
 const message = ref("");
 const busy = ref(false);
+const headings = ref<HeadingItem[]>([]);
+const activeHeading = ref("");
+const tocNav = ref<HTMLElement>();
 // Job-relative path -> Markdown text; null when loading failed. Finished step files never change.
 const texts = ref(new Map<string, string | null>());
 // Wall clock of the last poll; running steps count up from their start with it.
@@ -32,6 +41,7 @@ const now = ref(Date.now());
 let offset = 0;
 let polling = false;
 let timer: number | undefined;
+let raf = 0;
 
 const job = computed(() => detail.value?.job);
 const domainName = computed(() => props.domains.find((item) => item.id === job.value?.domain_id)?.name);
@@ -141,13 +151,63 @@ async function load(path: string): Promise<void> {
   texts.value.set(path, response.ok ? await response.text() : null);
 }
 
+function updateActiveHeading(): void {
+  const list = headings.value;
+  if (list.length < 3 || active.value === META_TAB) {
+    activeHeading.value = "";
+    return;
+  }
+  let currentId = list[0]?.id ?? "";
+  for (const item of list) {
+    const el = document.getElementById(item.id);
+    if (el && el.getBoundingClientRect().top <= 132) currentId = item.id;
+  }
+  if (activeHeading.value === currentId) return;
+  activeHeading.value = currentId;
+  const box = tocNav.value?.parentElement;
+  const link = tocNav.value?.querySelector<HTMLElement>(`[data-toc="${currentId}"]`);
+  if (!box || !link) return;
+  const boxRect = box.getBoundingClientRect();
+  const linkRect = link.getBoundingClientRect();
+  const top = linkRect.top - boxRect.top + box.scrollTop;
+  const bottom = top + linkRect.height;
+  if (top < box.scrollTop + 12) box.scrollTop = Math.max(0, top - 12);
+  else if (bottom > box.scrollTop + box.clientHeight - 12) box.scrollTop = bottom - box.clientHeight + 12;
+}
+
+function onScroll(): void {
+  if (raf) return;
+  raf = window.requestAnimationFrame(() => {
+    raf = 0;
+    updateActiveHeading();
+  });
+}
+
+function setHeadings(items: HeadingItem[]): void {
+  headings.value = items;
+  void nextTick(updateActiveHeading);
+}
+
+function jump(event: MouseEvent, id: string): void {
+  event.preventDefault();
+  activeHeading.value = id;
+  document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
 watch(() => current.value?.path, (path) => { if (path) void load(path).catch(() => texts.value.set(path, null)); });
+watch(current, (file) => { if (!file) headings.value = []; });
+watch(active, () => { void nextTick(updateActiveHeading); });
 // A hidden player has no controls in view, so it must not keep playing there.
 watch(showVideo, (shown) => { if (!shown) player.value?.pause(); });
-onMounted(watchJob);
+onMounted(() => {
+  watchJob();
+  window.addEventListener("scroll", onScroll, { passive: true });
+});
 onBeforeUnmount(() => {
   polling = false;
   window.clearTimeout(timer);
+  window.removeEventListener("scroll", onScroll);
+  window.cancelAnimationFrame(raf);
 });
 </script>
 
@@ -183,15 +243,34 @@ onBeforeUnmount(() => {
     </nav>
     <JobMeta v-if="active === META_TAB" :detail :log :now :domain="domainName" :collection="collectionName" :spent="total" />
     <!-- v-show keeps the player mounted so its playback position survives switching to 元信息; hiding pauses it. -->
-    <section v-show="active !== META_TAB" class="card doc-card">
-      <video
-        v-if="video" v-show="showVideo" ref="player" class="video" controls preload="metadata"
-        :src="fileUrl(detail.preview_base, video.path)"
-      />
-      <p v-if="!current" class="empty">笔记生成后在这里预览。<a :href="`/jobs/${job.id}/meta`">查看处理步骤</a></p>
-      <p v-else-if="!texts.has(current.path)" class="empty">加载中…</p>
-      <p v-else-if="texts.get(current.path) === null" class="error">文件加载失败。</p>
-      <MarkdownView v-else :source="texts.get(current.path) ?? ''" :base="detail.preview_base" :assets="detail.assets" :seekable="Boolean(video)" @seek="seek" />
-    </section>
+    <div v-show="active !== META_TAB" class="doc-shell" :class="{ 'with-toc': headings.length >= 3 }">
+      <aside v-if="headings.length >= 3" class="card toc-side" aria-label="目录">
+        <div class="toc-head">
+          <span>目录</span>
+          <small>{{ headings.length }} 节</small>
+        </div>
+        <nav ref="tocNav" aria-label="文章目录">
+          <a
+            v-for="item in headings" :key="item.id" :href="`#${item.id}`" :data-toc="item.id"
+            :class="{ sub: item.level === 3, on: activeHeading === item.id }" @click="jump($event, item.id)"
+          >
+            {{ item.text }}
+          </a>
+        </nav>
+      </aside>
+      <section class="card doc-card">
+        <video
+          v-if="video" v-show="showVideo" ref="player" class="video" controls preload="metadata"
+          :src="fileUrl(detail.preview_base, video.path)"
+        />
+        <p v-if="!current" class="empty">笔记生成后在这里预览。<a :href="`/jobs/${job.id}/meta`">查看处理步骤</a></p>
+        <p v-else-if="!texts.has(current.path)" class="empty">加载中…</p>
+        <p v-else-if="texts.get(current.path) === null" class="error">文件加载失败。</p>
+        <MarkdownView
+          v-else :source="texts.get(current.path) ?? ''" :base="detail.preview_base"
+          :assets="detail.assets" :seekable="Boolean(video)" @seek="seek" @headings="setHeadings"
+        />
+      </section>
+    </div>
   </div>
 </template>

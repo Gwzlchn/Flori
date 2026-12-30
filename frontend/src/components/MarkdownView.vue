@@ -14,7 +14,7 @@ interface HeadingItem {
 
 // `seekable` is set while a player is on screen; only then are timestamps made clickable.
 const props = defineProps<{ source: string; base: string; assets: Record<string, string>; seekable?: boolean }>();
-const emit = defineEmits<{ seek: [seconds: number] }>();
+const emit = defineEmits<{ seek: [seconds: number]; headings: [items: HeadingItem[]] }>();
 
 const CJK_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Bopomofo}\u3000-\u303F\uFE30-\uFE6F\uFF00-\uFFEF]/u;
 const CJK_PUNCT = /[\u3001-\u303F\uFE10-\uFE1F\uFE30-\uFE6F\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65\u2014\u2018-\u201D\u2026\u00B7]/u;
@@ -287,6 +287,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener("scroll", onScroll);
   if (dialog.value?.open) dialog.value.close();
+  emit("headings", []);
 });
 
 // Papers and notes write formulas as $…$ and $$…$$, which Obsidian renders. KaTeX is large and only
@@ -315,6 +316,10 @@ const parts = computed(() => {
   const html = md.render(body, { headings });
   return { front: front?.[1] ?? "", html, headings, math: math.value };
 });
+
+watchEffect(() => {
+  emit("headings", parts.value.headings);
+});
 </script>
 
 <template>
@@ -322,7 +327,7 @@ const parts = computed(() => {
     <summary>属性</summary>
     <pre>{{ parts.front }}</pre>
   </details>
-  <details v-if="parts.headings.length >= 3" class="toc">
+  <details v-if="parts.headings.length >= 3" class="toc toc-mobile">
     <summary>目录 ({{ parts.headings.length }} 节)</summary>
     <nav aria-label="文章目录">
       <a

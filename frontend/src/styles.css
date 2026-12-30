@@ -230,6 +230,7 @@ input[type="checkbox"] { width: 18px; height: 18px; margin: 0; accent-color: var
 .toc a { display: block; padding: 5px 8px; border-radius: 4px; color: #4a4843; font-size: 14px; line-height: 1.45; text-decoration: none; overflow-wrap: anywhere; }
 .toc a:hover { color: var(--brand-dark); background: var(--brand-soft); }
 .toc a.sub { padding-left: 20px; color: var(--muted); font-size: 13.5px; }
+.toc-side { display: none; }
 .lightbox { max-width: 95vw; max-height: 90vh; margin: auto; padding: 0; overflow: visible; border: 0; background: transparent; }
 .lightbox::backdrop { background: rgb(15 15 15 / 78%); backdrop-filter: blur(2px); }
 .lightbox-body { position: relative; display: flex; flex-direction: column; gap: 8px; align-items: center; }
@@ -253,6 +254,21 @@ input[type="checkbox"] { width: 18px; height: 18px; margin: 0; accent-color: var
   .video { width: min(100%, 640px); max-height: 360px; margin: 0 auto 22px; }
   .markdown img, .markdown .md-figure img { display: block; width: auto; max-width: min(100%, 640px); max-height: 380px; margin: 0 auto; }
   .markdown .md-figure figcaption { max-width: 640px; margin: 8px auto 0; }
+}
+
+@media (min-width: 960px) {
+  .job-page { width: min(1160px, 100%); }
+  .doc-shell.with-toc { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 16px; align-items: start; }
+  .doc-shell:not(.with-toc) > .doc-card { width: min(920px, 100%); margin: 0 auto; }
+  .toc-mobile { display: none; }
+  .toc-side { position: sticky; top: 108px; display: block; max-height: calc(100vh - 124px); padding: 14px 10px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+  .toc-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 8px; padding: 0 8px 8px; border-bottom: 1px solid var(--line-soft); color: var(--ink); font-size: 13px; font-weight: 700; }
+  .toc-head small { color: var(--muted); font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
+  .toc-side nav { display: grid; gap: 2px; }
+  .toc-side a { display: block; padding: 5px 8px; border-left: 2px solid transparent; border-radius: 0 5px 5px 0; color: #5f5d57; font-size: 13px; line-height: 1.45; text-decoration: none; overflow-wrap: anywhere; }
+  .toc-side a.sub { padding-left: 18px; color: var(--muted); font-size: 12.5px; }
+  .toc-side a:hover { color: var(--ink); background: var(--line-soft); }
+  .toc-side a.on { border-left-color: var(--brand); color: var(--brand-dark); background: var(--brand-soft); font-weight: 600; }
 }
 
 @media (max-width: 600px) {
