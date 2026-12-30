@@ -103,12 +103,12 @@ input[type="checkbox"] { width: 18px; height: 18px; margin: 0; accent-color: var
 
 .about-text p { max-width: 46em; }
 .about-text h2 { margin-top: 20px; }
-.scroll { overflow-x: auto; }
+.scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
 .grid { width: 100%; margin-bottom: 10px; border-collapse: collapse; }
-.grid th, .grid td { padding: 7px 14px 7px 0; border-bottom: 1px solid var(--line-soft); text-align: left; vertical-align: top; }
+.grid th, .grid td { padding: 7px 12px; border-bottom: 1px solid var(--line-soft); text-align: center; vertical-align: middle; white-space: nowrap; }
 .grid thead th { color: var(--muted); font-size: 13px; font-weight: 500; }
-.grid tbody th { color: var(--ink); white-space: nowrap; }
-.grid code { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+.grid tbody th { color: var(--ink); }
+.grid code { font-family: var(--mono); font-size: 12px; }
 .excluded { max-width: 46em; margin: 0 0 10px; padding-left: 1.3em; }
 .excluded li { padding: 2px 0; }
 .system { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 18px 32px; }
@@ -116,6 +116,7 @@ input[type="checkbox"] { width: 18px; height: 18px; margin: 0; accent-color: var
 .system .meta { margin-top: 6px; }
 
 .head { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-start; }
+.head > .grow { flex: 1 1 260px; }
 .detail { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 14px; align-items: start; }
 .video { display: block; width: 100%; max-height: 70vh; padding: 0; background: #111; scroll-margin-top: 108px; }
 .tabs { position: sticky; top: 54px; z-index: 9; display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; background: var(--surface); border-bottom: 1px solid var(--line); }
@@ -193,8 +194,10 @@ details[open] > .fold { margin-bottom: 10px; }
 .markdown pre { padding: 10px; overflow-x: auto; border-radius: 5px; background: var(--line-soft); }
 .markdown .katex-block { overflow-x: auto; overflow-y: hidden; }
 .markdown pre code { padding: 0; background: transparent; }
-.markdown table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
-.markdown th, .markdown td { padding: 5px 9px; border: 1px solid var(--line); }
+.markdown .table-scroll { width: 100%; margin: 12px 0; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.markdown table { display: table; width: 100%; border-collapse: collapse; }
+.markdown th, .markdown td { padding: 7px 12px; border: 1px solid var(--line); text-align: center !important; vertical-align: middle; white-space: nowrap; }
+.markdown thead th { color: var(--ink); background: var(--surface-soft); font-weight: 600; }
 .toc { margin-bottom: 16px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-soft); }
 .toc summary { color: var(--ink); cursor: pointer; font-size: 13px; font-weight: 600; user-select: none; }
 .toc[open] summary { margin-bottom: 8px; }
@@ -227,6 +230,7 @@ details[open] > .fold { margin-bottom: 10px; }
   .nav a { padding: 6px 8px; font-size: 13px; white-space: nowrap; }
   .page { padding: 12px 10px 48px; }
   .card { padding: 12px; }
+  .head { flex-direction: column; align-items: stretch; }
   input[type="text"], select, textarea, .submit .grow { font-size: 16px; }
   .row > select { flex: 1 1 40%; }
   .submit .row > .btn { flex: 1 1 100%; justify-content: center; }

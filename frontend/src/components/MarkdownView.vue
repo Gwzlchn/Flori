@@ -151,6 +151,22 @@ function collectHeadings(env: unknown): HeadingItem[] | undefined {
   return Array.isArray(env.headings) ? (env.headings as HeadingItem[]) : undefined;
 }
 
+md.renderer.rules.table_open = () => '<div class="table-scroll"><table>';
+md.renderer.rules.table_close = () => "</table></div>";
+
+const SCREEN_TAG = /[ \t]*[（(]画面[）)]/g;
+const SCREEN_PREFIX = /([（(])画面[，,][ \t]*/g;
+
+md.core.ruler.push("screen_tags", (state) => {
+  for (const block of state.tokens) {
+    if (block.type !== "inline" || !block.children) continue;
+    for (const child of block.children) {
+      if (child.type !== "text" || !child.content.includes("画面")) continue;
+      child.content = child.content.replace(SCREEN_TAG, "").replace(SCREEN_PREFIX, "$1");
+    }
+  }
+});
+
 md.core.ruler.push("headings", (state) => {
   const headings = collectHeadings(state.env);
   let seq = 0;

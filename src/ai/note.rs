@@ -161,6 +161,9 @@ pub(crate) async fn note_with(job_dir: &Path, out_dir: &Path, env: &Env) -> Step
     )
     .await?;
     let mut note = link_images(&reply, &pictures);
+    if job.pipeline == Pipeline::Video {
+        note = clean_screen_tags(&note);
+    }
     if !note.ends_with('\n') {
         note.push('\n');
     }
@@ -568,6 +571,140 @@ fn ffmpeg(env: &Env) -> Command {
         .envs(allowed.map(|(k, v)| (k, v)))
         .kill_on_drop(true);
     cmd
+}
+
+/// Removes bare `(画面)` / `（画面）` tags and `(画面,` / `（画面，` prefixes outside fenced
+/// code blocks and inline code spans, preserving substantive parenthesized notes.
+pub(super) fn clean_screen_tags(note: &str) -> String {
+    let mut out = String::with_capacity(note.len());
+    let mut fence: Option<(u8, usize)> = None;
+    for line in note.split_inclusive('\n') {
+        if let Some((ch, open_len)) = fence {
+            out.push_str(line);
+            if is_closing_fence(line, ch, open_len) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(opened) = opening_fence(line) {
+            fence = Some(opened);
+            out.push_str(line);
+            continue;
+        }
+        clean_screen_tags_line(line, &mut out);
+    }
+    out
+}
+
+fn opening_fence(line: &str) -> Option<(u8, usize)> {
+    let trimmed = strip_up_to_three_spaces(line);
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let len = trimmed.bytes().take_while(|&b| b == first).count();
+    if len < 3 {
+        return None;
+    }
+    let info = &trimmed[len..];
+    // Backtick fence info strings cannot contain backticks in CommonMark.
+    if first == b'`' && info.contains('`') {
+        return None;
+    }
+    Some((first, len))
+}
+
+fn is_closing_fence(line: &str, ch: u8, open_len: usize) -> bool {
+    let trimmed = strip_up_to_three_spaces(line);
+    let len = trimmed.bytes().take_while(|&b| b == ch).count();
+    len >= open_len
+        && trimmed[len..]
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+}
+
+fn strip_up_to_three_spaces(line: &str) -> &str {
+    let spaces = line.bytes().take(3).take_while(|&b| b == b' ').count();
+    &line[spaces..]
+}
+
+fn clean_screen_tags_line(mut rest: &str, out: &mut String) {
+    while !rest.is_empty() {
+        let Some(tick_pos) = rest.find('`') else {
+            clean_screen_tags_plain(rest, out);
+            return;
+        };
+        if tick_pos > 0 {
+            clean_screen_tags_plain(&rest[..tick_pos], out);
+            rest = &rest[tick_pos..];
+        }
+        let ticks = rest.bytes().take_while(|&b| b == b'`').count();
+        let after_open = &rest[ticks..];
+        if let Some(close_len) = find_matching_backticks(after_open, ticks) {
+            let span_len = ticks + close_len;
+            out.push_str(&rest[..span_len]);
+            rest = &rest[span_len..];
+        } else {
+            out.push_str(&rest[..ticks]);
+            rest = after_open;
+        }
+    }
+}
+
+fn find_matching_backticks(s: &str, wanted: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if run == wanted {
+                return Some(i + run);
+            }
+            i += run;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn clean_screen_tags_plain(mut rest: &str, out: &mut String) {
+    while !rest.is_empty() {
+        if let Some(after) = rest
+            .strip_prefix("（画面）")
+            .or_else(|| rest.strip_prefix("(画面)"))
+        {
+            trim_trailing_inline_space(out);
+            rest = after;
+        } else if let Some(after) = rest
+            .strip_prefix("（画面，")
+            .or_else(|| rest.strip_prefix("（画面,"))
+        {
+            out.push('（');
+            rest = after.trim_start_matches([' ', '\t']);
+        } else if let Some(after) = rest
+            .strip_prefix("(画面，")
+            .or_else(|| rest.strip_prefix("(画面,"))
+        {
+            out.push('(');
+            rest = after.trim_start_matches([' ', '\t']);
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+}
+
+fn trim_trailing_inline_space(out: &mut String) {
+    let bytes = out.as_bytes();
+    let mut trim_to = bytes.len();
+    while trim_to > 0 && matches!(bytes[trim_to - 1], b' ' | b'\t') {
+        trim_to -= 1;
+    }
+    // Keep line indentation and table pipe spacing (`|  |`).
+    if trim_to > 0 && !matches!(bytes[trim_to - 1], b'\n' | b'|') {
+        out.truncate(trim_to);
+    }
 }
 
 /// Replaces each `![描述](img:N)` with `![描述](assets/<basename>)` when N names a sent image and
