@@ -154,7 +154,7 @@ onBeforeUnmount(() => {
 <template>
   <p v-if="missing" class="empty">任务不存在。<a href="/">回到笔记列表</a></p>
   <p v-else-if="!detail || !job" class="empty">加载中…</p>
-  <div v-else class="stack">
+  <div v-else class="stack job-page">
     <header class="card head">
       <div class="grow">
         <h1>{{ job.title || job.source_id }}</h1>
@@ -190,7 +190,7 @@ onBeforeUnmount(() => {
       :src="fileUrl(detail.preview_base, video.path)"
     />
     <JobMeta v-if="active === META_TAB" :detail :log :now :domain="domainName" :collection="collectionName" :spent="total" />
-    <section v-else class="card">
+    <section v-else class="card doc-card">
       <p v-if="!current" class="empty">笔记生成后在这里预览。<a :href="`/jobs/${job.id}/meta`">查看处理步骤</a></p>
       <p v-else-if="!texts.has(current.path)" class="empty">加载中…</p>
       <p v-else-if="texts.get(current.path) === null" class="error">文件加载失败。</p>
