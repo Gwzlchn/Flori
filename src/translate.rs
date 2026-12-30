@@ -485,6 +485,9 @@ fn span_len(s: &str, pipeline: Pipeline) -> usize {
     if pipeline == Pipeline::Video {
         return 0;
     }
+    if s.starts_with('\u{2003}') {
+        return s.len() - s.trim_start_matches('\u{2003}').len();
+    }
     let closing = |open: usize, close: &str| s[open..].find(close).map(|i| open + i + close.len());
     if s.starts_with('`') {
         let ticks = s.bytes().take_while(|b| *b == b'`').count();

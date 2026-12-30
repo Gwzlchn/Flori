@@ -8,6 +8,16 @@ declare module "markdown-it" {
     attrGet(name: string): string | null;
     attrSet(name: string, value: string): void;
   }
+  interface Delim {
+    can_open: boolean;
+    can_close: boolean;
+    length: number;
+  }
+  class InlineState {
+    readonly src: string;
+    readonly posMax: number;
+    scanDelims(start: number, canSplitWord: boolean): Delim;
+  }
   interface Renderer {
     readonly rules: { image: Rule; [name: string]: Rule };
     renderInlineAsText(tokens: Token[], options: unknown, env: unknown): string;
@@ -22,7 +32,13 @@ declare module "markdown-it" {
     constructor(options?: Readonly<{ html?: boolean; linkify?: boolean; typographer?: boolean }>);
     readonly renderer: Renderer;
     readonly core: { ruler: { push(name: string, rule: (state: CoreState) => void): void } };
-    readonly utils: { escapeHtml(text: string): string };
+    readonly inline: { State: typeof InlineState };
+    readonly utils: {
+      escapeHtml(text: string): string;
+      isWhiteSpace(code: number): boolean;
+      isMdAsciiPunct(code: number): boolean;
+      isPunctCharCode(code: number): boolean;
+    };
     render(source: string): string;
     use<T>(plugin: (md: MarkdownIt, options?: T) => unknown, options?: T): this;
   }

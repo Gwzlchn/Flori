@@ -1555,3 +1555,43 @@ async fn video_text_is_escaped_and_money_is_translated_whole() {
     assert!(speech_md.contains("\\$20 a month and Pro costs \\$200"));
     assert!(quoted_md.starts_with("\\- a list") && quoted_md.contains("\n\\+ another"));
 }
+
+#[test]
+fn algorithm_blockquote_keeps_em_space_indents_as_placeholders() {
+    let md = "> **Algorithm 1** Intra Node Reduce.\n>\n\
+              > **for** *i in N* **do**  \n\
+              > \u{2003}\u{2003}`// Transfer`  \n\
+              > \u{2003}\u{2003}**while** *$Dg\\_i$* **do**  \n\
+              > \u{2003}\u{2003}\u{2003}\u{2003}Dc\\_i += 1  \n\
+              > \u{2003}\u{2003}end while  \n\
+              > end for\n";
+    let blocks = split_blocks(md);
+    assert_eq!(blocks.len(), 1);
+    assert!(!blocks[0].keep);
+    let seg = protect(&blocks[0].text, Pipeline::Arxiv);
+    let em_spans: Vec<&str> = seg
+        .spans
+        .iter()
+        .map(String::as_str)
+        .filter(|s| s.starts_with('\u{2003}'))
+        .collect();
+    assert_eq!(
+        em_spans,
+        [
+            "\u{2003}\u{2003}",
+            "\u{2003}\u{2003}",
+            "\u{2003}\u{2003}\u{2003}\u{2003}",
+            "\u{2003}\u{2003}"
+        ]
+    );
+    assert!(!seg.text.contains('\u{2003}'));
+    let echoed = serde_json::json!({"segments": [{"id": "1", "text": seg.text}]}).to_string();
+    let checked = check(&echoed, std::slice::from_ref(&seg)).unwrap();
+    let restored = seg.restore(checked[0].as_ref().unwrap());
+    assert_eq!(restored, blocks[0].text);
+    let dropped = serde_json::json!({
+        "segments": [{"id": "1", "text": seg.text.replace("⟦1⟧", "")}]
+    })
+    .to_string();
+    assert!(check(&dropped, &[seg]).unwrap()[0].is_err());
+}

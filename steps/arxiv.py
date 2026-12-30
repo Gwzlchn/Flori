@@ -277,6 +277,33 @@ def fence(code: str) -> str:
     return f"{mark}\n{code}\n{mark}"
 
 
+def code_span(raw: str) -> str:
+    """Wraps raw code text in a backtick span while keeping outer spaces outside the ticks."""
+    norm = " ".join(raw.split())
+    if not norm:
+        return " " if raw else ""
+    lead = " " if raw[:1].isspace() else ""
+    trail = " " if raw[-1:].isspace() else ""
+    mark = "`" * max([1] + [len(run) + 1 for run in re.findall(r"`+", norm)])
+    pad = " " if norm.startswith("`") or norm.endswith("`") else ""
+    return f"{lead}{mark}{pad}{norm}{pad}{mark}{trail}"
+
+
+def indent_half_ems(raw: str) -> int:
+    """Leading visual indent in half-em units; ASCII whitespace is HTML formatting noise."""
+    width = 0
+    for ch in raw:
+        if ch in " \t\r\n":
+            continue
+        if ch in "\u2003\u3000":
+            width += 2
+        elif ch.isspace():
+            width += 1
+        else:
+            break
+    return width
+
+
 def span(cell, attr: str, limit: int) -> int:
     """A cell's colspan or rowspan: 1 when missing or malformed, never above limit, so a forged
     span cannot make the grid huge (HTML itself caps colspan at 1000). str.isdigit would pass "²",
@@ -347,11 +374,27 @@ class Converter:
             return any(not self.skipped(inner) for inner in node.find_all(BLOCK_INSIDE_SPAN))
         return node.name in BLOCK_TAGS
 
+    def is_code(self, node) -> bool:
+        if not isinstance(node, Tag) or self.skipped(node) or self.is_block(node):
+            return False
+        if node.name == "a" and node.get("href", "").startswith(("http://", "https://")) and not self.plain:
+            return False
+        return node.name == "code" or (
+            "ltx_font_typewriter" in (node.get("class") or ()) and node.find("math") is None
+        )
+
     def blocks(self, node) -> list[str]:
         out: list[str] = []
         pending: list[str] = []
+        code_buf: list[str] = []
+
+        def flush_code() -> None:
+            if code_buf:
+                pending.append(code_span("".join(code_buf)))
+                code_buf.clear()
 
         def flush() -> None:
+            flush_code()
             text = " ".join("".join(pending).split())
             if text:
                 out.append(literal_start(text))
@@ -364,9 +407,13 @@ class Converter:
                 if self.is_block(child):
                     flush()
                     out.extend(self.block(child))
+                elif self.is_code(child):
+                    code_buf.append(child.get_text())
                 else:
+                    flush_code()
                     pending.append(self.inline_tag(child))
             elif isinstance(child, NavigableString) and not isinstance(child, Comment):
+                flush_code()
                 pending.append(escape(str(child)))
         flush()
         return out
@@ -393,10 +440,16 @@ class Converter:
             return self.bullet_list(node)
         if name == "pre":
             return [fence(node.get_text().strip("\n"))]
+        algo_classes = {"ltx_algorithm", "ltx_float_algorithm"}
+        if name == "figure" and (classes & algo_classes) and not any(
+            algo_classes & set(p.get("class") or ()) for p in node.parents if isinstance(p, Tag)
+        ):
+            body = "\n\n".join(self.blocks(node))
+            return ["\n".join("> " + line if line else ">" for line in body.split("\n"))] if body else []
         if "ltx_listing" in classes:
             return self.listing(node)
         if name == "blockquote":
-            return ["\n".join("> " + line for line in "\n\n".join(self.blocks(node)).split("\n"))]
+            return ["\n".join("> " + line if line else ">" for line in "\n\n".join(self.blocks(node)).split("\n"))]
         if name == "dl":
             return self.description(node)
         if "ltx_bibliography" in classes:
@@ -488,20 +541,49 @@ class Converter:
     def listing(self, node) -> list[str]:
         for noise in node.select(".ltx_tag_listingline, .ltx_listing_data"):
             noise.decompose()
+        algo_classes = {"ltx_algorithm", "ltx_float_algorithm"}
+        in_algo = any(algo_classes & set(p.get("class") or ()) for p in node.parents if isinstance(p, Tag))
+        has_rule = node.select_one(".ltx_rule") is not None
         lines = node.select(".ltx_listingline") or [node]
-        if node.find("math") is None:
+        if not in_algo and not has_rule and node.find("math") is None:
             return [fence("\n".join(line.get_text().strip("\n") for line in lines))]
-        texts = [literal_start(" ".join(self.inline(line).split())) for line in lines]
-        return ["  \n".join(t for t in texts if t)]
+        for rule in node.select(".ltx_rule"):
+            rule.decompose()
+        pairs = []
+        for line in lines:
+            width = indent_half_ems(line.get_text())
+            text = literal_start(" ".join(self.inline(line).split()))
+            if text:
+                pairs.append((width, text))
+        if not pairs:
+            return []
+        base = min(width for width, _ in pairs)
+        unit = min((width - base for width, _ in pairs if width > base), default=1)
+        rendered = ["\u2003\u2003" * min(round((width - base) / unit), 8) + text for width, text in pairs]
+        return ["  \n".join(rendered)]
 
     def inline(self, node) -> str:
         parts = []
+        code_buf: list[str] = []
+
+        def flush_code() -> None:
+            if code_buf:
+                parts.append(code_span("".join(code_buf)))
+                code_buf.clear()
+
         for child in node.children:
             if isinstance(child, Tag):
-                if not self.skipped(child):
+                if self.skipped(child):
+                    continue
+                if self.is_code(child):
+                    code_buf.append(child.get_text())
+                else:
+                    flush_code()
                     parts.append(self.inline_tag(child))
             elif isinstance(child, NavigableString) and not isinstance(child, Comment):
+                flush_code()
                 parts.append(escape(str(child)))
+        flush_code()
         return "".join(parts)
 
     def inline_tag(self, node) -> str:
@@ -522,13 +604,8 @@ class Converter:
             text = node.get_text(" ", strip=True)
             target = link_target(href)
             return target if text in ("", href) else f"[{' '.join(self.inline(node).split())}]({target})"
-        if name == "code" or ("ltx_font_typewriter" in classes and node.find("math") is None):
-            code = " ".join(node.get_text().split())
-            if not code:
-                return ""
-            mark = "`" * max([1] + [len(run) + 1 for run in re.findall(r"`+", code)])
-            pad = " " if code.startswith("`") or code.endswith("`") else ""
-            return f"{mark}{pad}{code}{pad}{mark}"
+        if self.is_code(node):
+            return code_span(node.get_text())
         inner = self.inline(node)
         if name in {"em", "i"} or "ltx_font_italic" in classes:
             return self.wrap(inner, "*")

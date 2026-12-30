@@ -10,7 +10,68 @@ import { fileUrl } from "../client";
 const props = defineProps<{ source: string; base: string; assets: Record<string, string>; seekable?: boolean }>();
 const emit = defineEmits<{ seek: [seconds: number] }>();
 
+const CJK_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Bopomofo}\u3000-\u303F\uFE30-\uFE6F\uFF00-\uFFEF]/u;
+const CJK_PUNCT = /[\u3001-\u303F\uFE10-\uFE1F\uFE30-\uFE6F\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65\u2014\u2018-\u201D\u2026\u00B7]/u;
+const isCjkChar = (code: number): boolean => CJK_CHAR.test(String.fromCodePoint(code));
+const isCjkPunct = (code: number): boolean => CJK_PUNCT.test(String.fromCodePoint(code));
+
 const md = new MarkdownIt({ html: false, linkify: false, typographer: false });
+
+// CommonMark blocks `**标题（PP）：**正文` because closing `**` follows punctuation and precedes
+// a Han character without whitespace. Loosen `*` flanking only at CJK boundaries so `_` keeps its
+// intraword behavior.
+class CjkStateInline extends md.inline.State {
+  override scanDelims(start: number, canSplitWord: boolean) {
+    const marker = this.src.charCodeAt(start);
+    if (marker !== 0x2a) {
+      return super.scanDelims(start, canSplitWord);
+    }
+    const max = this.posMax;
+    let lastChar = 0x20;
+    if (start > 0) {
+      const prev = this.src.charCodeAt(start - 1);
+      if (prev >= 0xdc00 && prev <= 0xdfff) {
+        if (start >= 2) {
+          const high = this.src.charCodeAt(start - 2);
+          lastChar = high >= 0xd800 && high <= 0xdbff ? (this.src.codePointAt(start - 2) ?? 0xfffd) : 0xfffd;
+        } else {
+          lastChar = 0xfffd;
+        }
+      } else if (prev >= 0xd800 && prev <= 0xdbff) {
+        lastChar = 0xfffd;
+      } else {
+        lastChar = prev;
+      }
+    }
+    let pos = start;
+    while (pos < max && this.src.charCodeAt(pos) === marker) pos += 1;
+    let nextChar = 0x20;
+    if (pos < max) {
+      const next = this.src.charCodeAt(pos);
+      if (next >= 0xd800 && next <= 0xdbff) {
+        const low = pos + 1 < max ? this.src.charCodeAt(pos + 1) : 0;
+        nextChar = low >= 0xdc00 && low <= 0xdfff ? (this.src.codePointAt(pos) ?? 0xfffd) : 0xfffd;
+      } else if (next >= 0xdc00 && next <= 0xdfff) {
+        nextChar = 0xfffd;
+      } else {
+        nextChar = next;
+      }
+    }
+    const isLastPunct = md.utils.isMdAsciiPunct(lastChar) || md.utils.isPunctCharCode(lastChar);
+    const isNextPunct = md.utils.isMdAsciiPunct(nextChar) || md.utils.isPunctCharCode(nextChar);
+    const isLastSpace = md.utils.isWhiteSpace(lastChar);
+    const isNextSpace = md.utils.isWhiteSpace(nextChar);
+    const leftFlanking = !isNextSpace && (!isNextPunct || isLastSpace || isLastPunct || isCjkChar(lastChar) || isCjkPunct(nextChar));
+    const rightFlanking = !isLastSpace && (!isLastPunct || isNextSpace || isNextPunct || isCjkChar(nextChar) || isCjkPunct(lastChar));
+    return {
+      can_open: leftFlanking && (canSplitWord || !rightFlanking || isLastPunct),
+      can_close: rightFlanking && (canSplitWord || !leftFlanking || isNextPunct),
+      length: pos - start,
+    };
+  }
+}
+md.inline.State = CjkStateInline;
+
 const image = md.renderer.rules.image;
 // Notes write images as `assets/<basename>`; in the job they live in the producing step's directory.
 // Any other image shows only its alt text. Paper text and AI output are untrusted, and an image

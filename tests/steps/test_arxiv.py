@@ -676,6 +676,54 @@ class ConvertMarkupTest(unittest.TestCase):
                       "[trap](https://a/x%29%5Bt%5D%28obsidian://y) then https://a/b%20%28c%29 end.", md)
         self.assertIn("[sale](https://a/50%25%25off?q=%41%252) and https://a/%25%", md)
 
+    def test_algorithm_float_preserves_indentation_and_merges_typewriter_comments(self) -> None:
+        rule = '\u2002<span class="ltx_rule">\xa0</span>\u2003'
+        md = self.convert(
+            '<figure class="ltx_float ltx_algorithm ltx_framed ltx_framed_top">'
+            '<figcaption class="ltx_caption"><span class="ltx_tag ltx_tag_float">'
+            '<span class="ltx_text ltx_font_bold">Algorithm\xa01</span> </span>Intra Node Reduce.</figcaption>'
+            '<div class="ltx_listing ltx_lst_numbers_left">'
+            '<div class="ltx_listingline"><span class="ltx_text ltx_font_bold">Data:</span> Dg: input</div>'
+            '<div class="ltx_listingline"><span class="ltx_text ltx_font_bold">Result:</span> Dc: output</div>'
+            '<div class="ltx_listingline"><span class="ltx_tag ltx_tag_listingline">1</span>'
+            '<span class="ltx_text ltx_font_bold">for</span> <em>i in N</em> <span class="ltx_text ltx_font_bold">do</span></div>'
+            f'<div class="ltx_listingline">{rule}<span class="ltx_tag ltx_tag_listingline">2</span>'
+            '<span class="ltx_text ltx_font_typewriter">// </span>'
+            '<span class="ltx_text ltx_font_typewriter">Transfer GPU Memory Data to CPU memory </span></div>'
+            f'<div class="ltx_listingline">{rule}<span class="ltx_tag ltx_tag_listingline">3</span>'
+            '<span class="ltx_text ltx_font_bold">while</span> <em><math alttext="Dg\\_i\\rightarrow Dc\\_i"></math></em> '
+            '<span class="ltx_text ltx_font_bold">do</span></div>'
+            f'<div class="ltx_listingline">{rule * 2}<span class="ltx_tag ltx_tag_listingline">4</span>'
+            '<span class="ltx_text ltx_font_bold">for</span> <em>j in M</em> <span class="ltx_text ltx_font_bold">do</span></div>'
+            f'<div class="ltx_listingline">{rule * 3}<span class="ltx_tag ltx_tag_listingline">5</span>'
+            'Dc_i += GPU-j</div>'
+            f'<div class="ltx_listingline">{rule * 2}<span class="ltx_tag ltx_tag_listingline">6</span>end for</div>'
+            f'<div class="ltx_listingline">{rule}<span class="ltx_tag ltx_tag_listingline">7</span>end while</div>'
+            '<div class="ltx_listingline"><span class="ltx_tag ltx_tag_listingline">8</span>end for</div>'
+            '</div></figure>'
+            '<div class="ltx_para"><p class="ltx_p">'
+            '<span class="ltx_font_typewriter">foo </span>bar and '
+            '<span class="ltx_font_typewriter">a</span><span class="ltx_font_typewriter">b</span></p></div>'
+        )
+        em2 = "\u2003\u2003"
+        expected = "\n".join([
+            "> **Algorithm 1** Intra Node Reduce.",
+            ">",
+            "> **Data:** Dg: input  ",
+            "> **Result:** Dc: output  ",
+            "> **for** *i in N* **do**  ",
+            f"> {em2}`// Transfer GPU Memory Data to CPU memory`  ",
+            f"> {em2}**while** *$Dg\\_i\\rightarrow Dc\\_i$* **do**  ",
+            f"> {em2 * 2}**for** *j in M* **do**  ",
+            f"> {em2 * 3}Dc\\_i += GPU-j  ",
+            f"> {em2 * 2}end for  ",
+            f"> {em2}end while  ",
+            "> end for",
+        ])
+        self.assertIn(expected, md)
+        self.assertNotIn("``Transfer", md)
+        self.assertIn("`foo` bar and `ab`", md)
+
 
 class CliTest(unittest.TestCase):
     def test_missing_dependency_gives_clear_error(self) -> None:
