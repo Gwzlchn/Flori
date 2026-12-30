@@ -3,6 +3,7 @@ declare module "markdown-it" {
   class Token {
     constructor(type: string, tag: string, nesting: number);
     readonly type: string;
+    readonly tag: string;
     content: string;
     children: Token[] | null;
     attrGet(name: string): string | null;
@@ -25,6 +26,7 @@ declare module "markdown-it" {
   type Rule = (tokens: Token[], index: number, options: unknown, env: unknown, self: Renderer) => string;
   interface CoreState {
     readonly tokens: Token[];
+    readonly env: unknown;
     readonly Token: typeof Token;
   }
 
@@ -39,7 +41,7 @@ declare module "markdown-it" {
       isMdAsciiPunct(code: number): boolean;
       isPunctCharCode(code: number): boolean;
     };
-    render(source: string): string;
+    render(source: string, env?: unknown): string;
     use<T>(plugin: (md: MarkdownIt, options?: T) => unknown, options?: T): this;
   }
 }
