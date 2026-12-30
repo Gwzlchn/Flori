@@ -315,6 +315,75 @@ const cards = computed(() => [
 </script>
 
 <template>
+  <section v-for="card in cards" :key="card.heading" class="card">
+    <h2>{{ card.heading }}</h2>
+    <table class="kv">
+      <tbody>
+        <tr v-for="row in card.rows" :key="row.label">
+          <th scope="row">{{ row.label }}</th>
+          <td>
+            <a v-if="row.href && row.newTab" :href="row.href" target="_blank" rel="noopener">{{ row.text }}</a>
+            <a v-else-if="row.href" :href="row.href">{{ row.text }}</a>
+            <span v-else-if="row.pill" class="pill" :class="row.pill">{{ row.text }}</span>
+            <template v-else>{{ row.text }}</template>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+    <details v-if="card.files && detail.files.length" class="artifacts">
+      <summary class="meta">产物文件 {{ detail.files.length }} 个</summary>
+      <ul class="files">
+        <li v-for="file in detail.files" :key="file.name">
+          <a :href="fileUrl(detail.preview_base, file.path)" target="_blank" rel="noopener">{{ fileLabel(file.name, stepMeta("translate")) }}</a>
+          <small class="meta">{{ file.path }}</small>
+        </li>
+      </ul>
+    </details>
+  </section>
+
+  <section v-if="aiSteps.length || detail.ai_usage" class="card stack">
+    <h2>AI 费用与用量明细</h2>
+    <div class="scroll">
+      <table class="grid">
+        <thead>
+          <tr>
+            <th>步骤</th>
+            <th>引擎 / 模型</th>
+            <th>调用</th>
+            <th>耗时</th>
+            <th>新输入</th>
+            <th>缓存读 (命中率%)</th>
+            <th>输出 (含思考)</th>
+            <th>费用</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="row in aiSteps" :key="row.name">
+            <th scope="row">{{ row.label }}</th>
+            <td><code>{{ row.toolModel }}</code></td>
+            <td>{{ row.calls }}</td>
+            <td>{{ row.durationMs == null ? "-" : duration(Math.round(row.durationMs / 1000)) }}</td>
+            <td>{{ row.usage ? tokens(uncachedInput(row.usage)) : "-" }}</td>
+            <td>{{ row.usage ? `${tokens(row.usage.cache_read_tokens)} (${cacheHitPercent(row.usage)}%)` : "-" }}</td>
+            <td>{{ row.usage ? formatOutput(row.usage) : "-" }}</td>
+            <td><b>{{ row.usage ? usd(row.usage.estimated_cost_usd ?? 0, exactCost(row.usage)) : "-" }}</b></td>
+          </tr>
+          <tr v-if="detail.ai_usage">
+            <th scope="row">合计</th>
+            <td>-</td>
+            <td>{{ aiTotals.calls }}</td>
+            <td>{{ aiTotals.hasDuration ? duration(Math.round(aiTotals.durationMs / 1000)) : "-" }}</td>
+            <td>{{ tokens(uncachedInput(detail.ai_usage)) }}</td>
+            <td>{{ tokens(detail.ai_usage.cache_read_tokens) }} ({{ cacheHitPercent(detail.ai_usage) }}%)</td>
+            <td>{{ formatOutput(detail.ai_usage) }}</td>
+            <td><b>{{ usd(detail.ai_usage.estimated_cost_usd ?? 0, exactCost(detail.ai_usage)) }}</b></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="meta">Claude CLI 上报为实付费用;agy / codex 为按官方 API 单价折算的等效费用(≈)。</p>
+  </section>
+
   <section class="card">
     <header class="list-head">
       <h2>处理步骤</h2>
@@ -388,74 +457,5 @@ const cards = computed(() => [
         </div>
       </li>
     </ol>
-  </section>
-
-  <section v-if="aiSteps.length || detail.ai_usage" class="card stack">
-    <h2>AI 费用与用量明细</h2>
-    <div class="scroll">
-      <table class="grid">
-        <thead>
-          <tr>
-            <th>步骤</th>
-            <th>引擎 / 模型</th>
-            <th>调用</th>
-            <th>耗时</th>
-            <th>新输入</th>
-            <th>缓存读 (命中率%)</th>
-            <th>输出 (含思考)</th>
-            <th>费用</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="row in aiSteps" :key="row.name">
-            <th scope="row">{{ row.label }}</th>
-            <td><code>{{ row.toolModel }}</code></td>
-            <td>{{ row.calls }}</td>
-            <td>{{ row.durationMs == null ? "-" : duration(Math.round(row.durationMs / 1000)) }}</td>
-            <td>{{ row.usage ? tokens(uncachedInput(row.usage)) : "-" }}</td>
-            <td>{{ row.usage ? `${tokens(row.usage.cache_read_tokens)} (${cacheHitPercent(row.usage)}%)` : "-" }}</td>
-            <td>{{ row.usage ? formatOutput(row.usage) : "-" }}</td>
-            <td><b>{{ row.usage ? usd(row.usage.estimated_cost_usd ?? 0, exactCost(row.usage)) : "-" }}</b></td>
-          </tr>
-          <tr v-if="detail.ai_usage">
-            <th scope="row">合计</th>
-            <td>-</td>
-            <td>{{ aiTotals.calls }}</td>
-            <td>{{ aiTotals.hasDuration ? duration(Math.round(aiTotals.durationMs / 1000)) : "-" }}</td>
-            <td>{{ tokens(uncachedInput(detail.ai_usage)) }}</td>
-            <td>{{ tokens(detail.ai_usage.cache_read_tokens) }} ({{ cacheHitPercent(detail.ai_usage) }}%)</td>
-            <td>{{ formatOutput(detail.ai_usage) }}</td>
-            <td><b>{{ usd(detail.ai_usage.estimated_cost_usd ?? 0, exactCost(detail.ai_usage)) }}</b></td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-    <p class="meta">Claude CLI 上报为实付费用;agy / codex 为按官方 API 单价折算的等效费用(≈)。</p>
-  </section>
-
-  <section v-for="card in cards" :key="card.heading" class="card">
-    <h2>{{ card.heading }}</h2>
-    <table class="kv">
-      <tbody>
-        <tr v-for="row in card.rows" :key="row.label">
-          <th scope="row">{{ row.label }}</th>
-          <td>
-            <a v-if="row.href && row.newTab" :href="row.href" target="_blank" rel="noopener">{{ row.text }}</a>
-            <a v-else-if="row.href" :href="row.href">{{ row.text }}</a>
-            <span v-else-if="row.pill" class="pill" :class="row.pill">{{ row.text }}</span>
-            <template v-else>{{ row.text }}</template>
-          </td>
-        </tr>
-      </tbody>
-    </table>
-    <details v-if="card.files && detail.files.length" class="artifacts">
-      <summary class="meta">产物文件 {{ detail.files.length }} 个</summary>
-      <ul class="files">
-        <li v-for="file in detail.files" :key="file.name">
-          <a :href="fileUrl(detail.preview_base, file.path)" target="_blank" rel="noopener">{{ fileLabel(file.name, stepMeta("translate")) }}</a>
-          <small class="meta">{{ file.path }}</small>
-        </li>
-      </ul>
-    </details>
   </section>
 </template>
