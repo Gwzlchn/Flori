@@ -752,12 +752,19 @@ pub async fn submit_feed(
         .ok_or_else(|| not_found("collection"))?;
     let translate = body.translate.unwrap_or(TranslateMode::Auto);
     let ai_tool = body.ai_tool.unwrap_or(s.config.ai_tool);
-    let (domain_id, cli) = (collection.domain_id, s.exec.tools().cli_version(ai_tool));
+    let transcribe_tool = body.transcribe_tool.unwrap_or(s.config.transcribe_tool);
+    let (domain_id, cli, transcribe_cli) = (
+        collection.domain_id,
+        s.exec.tools().cli_version(ai_tool),
+        s.exec.tools().cli_version(transcribe_tool),
+    );
     let results = db::create_jobs(
         &s.db,
         &s.config,
         ai_tool,
         cli,
+        transcribe_tool,
+        transcribe_cli,
         domain_id,
         Some(id),
         translate,
@@ -798,16 +805,20 @@ pub async fn submit_job(
         .ok_or_else(|| ApiError::new(ErrorCode::InvalidUrl, "not a supported link"))?;
     let translate = body.translate.unwrap_or(TranslateMode::Auto);
     let ai_tool = body.ai_tool.unwrap_or(s.config.ai_tool);
-    let (domain, collection, cli) = (
+    let transcribe_tool = body.transcribe_tool.unwrap_or(s.config.transcribe_tool);
+    let (domain, collection, cli, transcribe_cli) = (
         body.domain_id,
         body.collection_id,
         s.exec.tools().cli_version(ai_tool),
+        s.exec.tools().cli_version(transcribe_tool),
     );
     let results = db::create_jobs(
         &s.db,
         &s.config,
         ai_tool,
         cli,
+        transcribe_tool,
+        transcribe_cli,
         domain,
         collection,
         translate,

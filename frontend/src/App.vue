@@ -121,12 +121,12 @@ onBeforeUnmount(() => {
     </header>
     <main v-if="ready" class="page">
       <template v-if="route.view === 'home'">
-        <SubmitBar :domains :collections :default-tool="systemInfo?.ai.tool" @submitted="loadJobs" />
+        <SubmitBar :domains :collections :default-tool="systemInfo?.ai.tool" :default-transcribe-tool="systemInfo?.transcribe_tool" @submitted="loadJobs" />
         <NoteShelf :jobs :domains :collections />
       </template>
       <JobDetail v-else-if="route.view === 'job'" :id="route.id" :key="route.id" :tab="route.tab" :domains :collections />
       <TaxonomyPanel v-else-if="route.view === 'taxonomy'" :domains :collections @changed="loadTaxonomy" />
-      <FeedPanel v-else-if="route.view === 'feed'" :id="route.id" :key="route.id" :domains :collections :default-tool="systemInfo?.ai.tool" @changed="loadTaxonomy" />
+      <FeedPanel v-else-if="route.view === 'feed'" :id="route.id" :key="route.id" :domains :collections :default-tool="systemInfo?.ai.tool" :default-transcribe-tool="systemInfo?.transcribe_tool" @changed="loadTaxonomy" />
       <PromptsPage v-else-if="route.view === 'prompts'" />
       <DomainPrompts v-else-if="route.view === 'domain-prompts'" :id="route.id" :key="route.id" :domains />
       <AboutPage v-else-if="route.view === 'about'" />

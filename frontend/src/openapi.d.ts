@@ -322,8 +322,11 @@ export interface components {
         AiSpec: {
             cli_version: string;
             model_note: string;
+            model_transcribe?: string | null;
             model_translate: string;
             tool: components["schemas"]["AiTool"];
+            transcribe_cli_version?: string | null;
+            transcribe_tool?: null | components["schemas"]["AiTool"];
         };
         /** @enum {string} */
         AiTool: "agy" | "codex" | "claude";
@@ -409,6 +412,7 @@ export interface components {
             ai_tool?: null | components["schemas"]["AiTool"];
             /** @description 1-20 items. */
             items: components["schemas"]["FeedPick"][];
+            transcribe_tool?: null | components["schemas"]["AiTool"];
             translate?: null | components["schemas"]["TranslateMode"];
         };
         FeedSubmitResult: {
@@ -588,6 +592,7 @@ export interface components {
             collection_id?: number | null;
             /** Format: int64 */
             domain_id: number;
+            transcribe_tool?: null | components["schemas"]["AiTool"];
             translate?: null | components["schemas"]["TranslateMode"];
             url: string;
         };
@@ -619,9 +624,11 @@ export interface components {
              */
             notes: number;
             proxy: boolean;
+            /** @description Default AI tool used by `video-transcribe`. */
+            transcribe_tool: components["schemas"]["AiTool"];
             vault_name: string;
             version: string;
-            /** @description Model used by `video-transcribe` (via `agy`). */
+            /** @description Model used by the default `video-transcribe` tool. */
             video_model: string;
             /**
              * Format: int32

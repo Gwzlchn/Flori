@@ -114,6 +114,11 @@ const processing = computed((): Row[] => {
   const models = ai && [
     ai.tool, `笔记 ${ai.model_note}`, job.translate === "auto" ? `翻译 ${ai.model_translate}` : undefined,
   ].filter(Boolean).join(" · ");
+  const transcribe = ai?.transcribe_tool && [
+    ai.transcribe_tool,
+    ai.model_transcribe ? `模型 ${ai.model_transcribe}` : undefined,
+    ai.transcribe_cli_version ? `CLI ${ai.transcribe_cli_version}` : undefined,
+  ].filter(Boolean).join(" · ");
   return rows([
     ["任务序号", `#${job.id}`],
     ["任务 ID", job.job_key],
@@ -124,7 +129,8 @@ const processing = computed((): Row[] => {
     ["创建于", shortTime(job.created)],
     ["更新于", shortTime(job.updated)],
     ["各步共用时", props.spent > 0 ? duration(props.spent) : undefined],
-    ["AI 工具与模型", models || undefined],
+    ["笔记引擎与模型", models || undefined],
+    ["转写引擎与模型", transcribe || undefined],
     ["CLI 版本", ai?.cli_version],
     ["AI 调用次数", calls > 0 ? `${calls} 次` : undefined],
     ["vault 路径", props.detail.vault_path ?? undefined],

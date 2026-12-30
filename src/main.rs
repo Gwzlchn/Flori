@@ -16,16 +16,30 @@ mod video;
 
 use std::{collections::BTreeMap, env, path::Path, path::PathBuf, process::ExitCode, sync::Arc};
 
+use serde::Deserialize;
+
 use pipeline::{AiTool, StepFailure, StepName};
 
-/// Per-tool model names for note generation and translation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+const BUILTIN_AI_CONFIG: &str = include_str!("../config/ai.json");
+
+/// Per-tool model names for note generation, translation, and video transcription.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolModels {
     pub note: String,
     pub translate: String,
+    pub transcribe: String,
 }
 
-/// Runtime configuration. Environment variables are the only source; see `.env.example`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AiDefaults {
+    note_tool: AiTool,
+    transcribe_tool: AiTool,
+    tools: BTreeMap<AiTool, ToolModels>,
+}
+
+/// Runtime configuration. Environment variables override defaults loaded from `config/ai.json`.
 #[derive(Debug, Clone)]
 pub struct Config {
     pub data_dir: PathBuf,
@@ -45,56 +59,100 @@ pub struct Config {
     pub public_url: String,
     pub vault_name: String,
     pub ai_tool: AiTool,
+    pub transcribe_tool: AiTool,
     pub ai_models: BTreeMap<AiTool, ToolModels>,
-    pub agy_model_video: String,
     pub bili_sessdata: Option<String>,
     pub claude_oauth_token: Option<String>,
     pub codex_home: Option<PathBuf>,
 }
 
-fn default_models(tool: AiTool) -> (&'static str, &'static str) {
-    match tool {
-        AiTool::Agy => ("gemini-4-carbon-high", "gemini-helium-high"),
-        AiTool::Codex => ("gpt-6.3-astra", "gpt-6-luna"),
-        AiTool::Claude => ("claude-opus-5-5", "claude-sonnet-5-5"),
+fn parse_ai_defaults(raw: &str, source: &str) -> Result<AiDefaults, String> {
+    let defaults: AiDefaults =
+        serde_json::from_str(raw).map_err(|e| format!("parse {source}: {e}"))?;
+    for tool in AiTool::ALL {
+        let models = defaults
+            .tools
+            .get(&tool)
+            .ok_or_else(|| format!("{source}: missing tools.{tool}"))?;
+        for (field, value) in [
+            ("note", &models.note),
+            ("translate", &models.translate),
+            ("transcribe", &models.transcribe),
+        ] {
+            if value.trim().is_empty() {
+                return Err(format!("{source}: tools.{tool}.{field} must not be empty"));
+            }
+        }
     }
+    Ok(defaults)
+}
+
+fn load_ai_defaults() -> Result<AiDefaults, String> {
+    if let Some(path) = optional("FLORI_AI_CONFIG") {
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("read FLORI_AI_CONFIG ({path}): {e}"))?;
+        return parse_ai_defaults(&raw, &path);
+    }
+    for candidate in ["/app/config/ai.json", "config/ai.json"] {
+        if Path::new(candidate).is_file() {
+            let raw =
+                std::fs::read_to_string(candidate).map_err(|e| format!("read {candidate}: {e}"))?;
+            return parse_ai_defaults(&raw, candidate);
+        }
+    }
+    parse_ai_defaults(BUILTIN_AI_CONFIG, "built-in config/ai.json")
 }
 
 impl Config {
     fn from_env() -> Result<Config, String> {
         let data_dir = PathBuf::from(var_or("FLORI_DATA_DIR", "/data"));
-        let ai_tool: AiTool = var_or("FLORI_AI_TOOL", "claude").parse().map_err(|_| {
-            format!(
-                "FLORI_AI_TOOL must be agy, codex or claude, got {:?}",
-                var_or("FLORI_AI_TOOL", "claude")
-            )
-        })?;
+        let defaults = load_ai_defaults()?;
+        let ai_tool: AiTool = match optional("FLORI_AI_TOOL") {
+            Some(raw) => raw
+                .parse()
+                .map_err(|_| format!("FLORI_AI_TOOL must be agy, codex or claude, got {raw:?}"))?,
+            None => defaults.note_tool,
+        };
+        let transcribe_tool: AiTool = match optional("FLORI_TRANSCRIBE_TOOL") {
+            Some(raw) => raw.parse().map_err(|_| {
+                format!("FLORI_TRANSCRIBE_TOOL must be agy, codex or claude, got {raw:?}")
+            })?,
+            None => defaults.transcribe_tool,
+        };
         let mut ai_models = BTreeMap::new();
         for tool in AiTool::ALL {
             let prefix = tool.as_str().to_ascii_uppercase();
-            let note_key = format!("FLORI_{prefix}_MODEL_NOTE");
-            let translate_key = format!("FLORI_{prefix}_MODEL_TRANSLATE");
-            let (def_note, def_translate) = default_models(tool);
-            let (note, translate) = if tool == ai_tool {
-                let note = optional(&note_key)
-                    .or_else(|| optional("FLORI_AI_MODEL_NOTE"))
-                    .ok_or_else(|| format!("{note_key} or FLORI_AI_MODEL_NOTE is required"))?;
-                let translate = optional(&translate_key)
-                    .or_else(|| optional("FLORI_AI_MODEL_TRANSLATE"))
-                    .ok_or_else(|| {
-                        format!("{translate_key} or FLORI_AI_MODEL_TRANSLATE is required")
-                    })?;
-                (note, translate)
-            } else {
-                (
-                    var_or(&note_key, def_note),
-                    var_or(&translate_key, def_translate),
-                )
-            };
-            ai_models.insert(tool, ToolModels { note, translate });
+            let def = &defaults.tools[&tool];
+            let note = optional(&format!("FLORI_{prefix}_MODEL_NOTE"))
+                .or_else(|| {
+                    (tool == ai_tool)
+                        .then(|| optional("FLORI_AI_MODEL_NOTE"))
+                        .flatten()
+                })
+                .unwrap_or_else(|| def.note.clone());
+            let translate = optional(&format!("FLORI_{prefix}_MODEL_TRANSLATE"))
+                .or_else(|| {
+                    (tool == ai_tool)
+                        .then(|| optional("FLORI_AI_MODEL_TRANSLATE"))
+                        .flatten()
+                })
+                .unwrap_or_else(|| def.translate.clone());
+            let transcribe = optional(&format!("FLORI_{prefix}_MODEL_TRANSCRIBE"))
+                .or_else(|| {
+                    (tool == AiTool::Agy)
+                        .then(|| optional("FLORI_AGY_MODEL_VIDEO"))
+                        .flatten()
+                })
+                .unwrap_or_else(|| def.transcribe.clone());
+            ai_models.insert(
+                tool,
+                ToolModels {
+                    note,
+                    translate,
+                    transcribe,
+                },
+            );
         }
-        let agy_model_video = optional("FLORI_AGY_MODEL_VIDEO")
-            .unwrap_or_else(|| ai_models[&AiTool::Agy].translate.clone());
         Ok(Config {
             listen: var_or("FLORI_LISTEN", "0.0.0.0:8780"),
             web_user: var_or("FLORI_WEB_USER", "flori"),
@@ -109,8 +167,8 @@ impl Config {
                 .to_owned(),
             vault_name: var_or("FLORI_VAULT_NAME", "flori"),
             ai_tool,
+            transcribe_tool,
             ai_models,
-            agy_model_video,
             bili_sessdata: optional("FLORI_BILI_SESSDATA"),
             claude_oauth_token: optional("CLAUDE_CODE_OAUTH_TOKEN"),
             codex_home: optional("CODEX_HOME").map(PathBuf::from),
@@ -120,6 +178,10 @@ impl Config {
 
     pub fn models(&self, tool: AiTool) -> &ToolModels {
         &self.ai_models[&tool]
+    }
+
+    pub fn transcribe_model(&self, tool: AiTool) -> &str {
+        &self.models(tool).transcribe
     }
 
     /// The proxy of every yt-dlp request to YouTube, the download and the feed listing alike:
@@ -249,4 +311,42 @@ fn run_step(name: StepName, job_dir: &Path, out_dir: &Path) -> pipeline::StepRes
             ))),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_ai_config_is_valid() {
+        let defaults = parse_ai_defaults(BUILTIN_AI_CONFIG, "config/ai.json").unwrap();
+        assert_eq!(defaults.note_tool, AiTool::Codex);
+        assert_eq!(defaults.transcribe_tool, AiTool::Agy);
+        assert_eq!(defaults.tools[&AiTool::Codex].note, "gpt-6.3-astra");
+        assert_eq!(
+            defaults.tools[&AiTool::Agy].transcribe,
+            "gemini-helium-high"
+        );
+    }
+
+    #[test]
+    fn parse_ai_defaults_rejects_missing_tool_or_empty_model() {
+        let missing = r#"{"note_tool":"codex","transcribe_tool":"agy","tools":{"agy":{"note":"a","translate":"b","transcribe":"c"}}}"#;
+        assert!(
+            parse_ai_defaults(missing, "test")
+                .unwrap_err()
+                .contains("missing tools.")
+        );
+
+        let empty = r#"{"note_tool":"codex","transcribe_tool":"agy","tools":{
+            "agy":{"note":"a","translate":"b","transcribe":" "},
+            "codex":{"note":"a","translate":"b","transcribe":"c"},
+            "claude":{"note":"a","translate":"b","transcribe":"c"}
+        }}"#;
+        assert!(
+            parse_ai_defaults(empty, "test")
+                .unwrap_err()
+                .contains("must not be empty")
+        );
+    }
 }

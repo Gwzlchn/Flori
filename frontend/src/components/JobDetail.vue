@@ -36,8 +36,9 @@ function metaChips(meta: Schemas["StepInfo"]["meta"]): string[] {
   if (text("uploader")) chips.push(`上传者 ${text("uploader")}`);
   if (text("published")) chips.push(`发布于 ${text("published")}`);
   const origin = text("origin");
-  if (origin === "ai") chips.push("转写来源 AI 视频直读");
-  else if (origin === "ai+subtitle") chips.push("转写来源 AI 视频直读(含参考字幕)");
+  const transcribeTool = text("tool");
+  if (origin === "ai") chips.push(`转写来源 AI 视频直读${transcribeTool ? `(${transcribeTool})` : ""}`);
+  else if (origin === "ai+subtitle") chips.push(`转写来源 AI${transcribeTool ? `(${transcribeTool})` : ""}(含参考字幕)`);
   else if (origin === "whisper") chips.push("转写来源 whisper");
   else if (origin === "subtitle") chips.push(`转写来源 ${transcriptSource[text("subtitle_kind") ?? ""] ?? "字幕"}`);
   const model = text("model");

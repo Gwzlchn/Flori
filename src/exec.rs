@@ -222,11 +222,15 @@ impl Inner {
                         .iter()
                         .map(|t| ("CLAUDE_CODE_OAUTH_TOKEN", t.into())),
                 );
-                if job.ai.tool == AiTool::Codex {
+                if job.ai.tool == AiTool::Codex || job.ai.transcribe_tool == Some(AiTool::Codex) {
                     env.extend(c.codex_home.iter().map(|h| ("CODEX_HOME", h.into())));
                 }
                 if name == StepName::VideoTranscribe {
-                    env.push(("FLORI_VIDEO_MODEL", c.agy_model_video.clone().into()));
+                    let model = job.ai.model_transcribe.clone().unwrap_or_else(|| {
+                        let tool = job.ai.transcribe_tool.unwrap_or(c.transcribe_tool);
+                        c.transcribe_model(tool).to_owned()
+                    });
+                    env.push(("FLORI_VIDEO_MODEL", model.into()));
                 }
                 // Outside the step directory, so failed attempts keep their calls' records.
                 let ai_log = job_dir.join("ai");

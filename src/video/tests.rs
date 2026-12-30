@@ -1444,3 +1444,73 @@ async fn multi_window_transcribe_slices_clips_and_shifts_timestamps() {
     assert_eq!(transcript.sections[1].start_ms, 480_000);
     assert_eq!(transcript.sections[1].keyframes[0].ms, 481_000);
 }
+
+#[tokio::test]
+async fn codex_transcribe_refines_reference_subs_and_rejects_missing_subs() {
+    let fake_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake");
+    let home = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let path_env = format!("{}:/usr/bin:/bin", fake_dir.display());
+    let env = vec![
+        ("PATH".into(), path_env.into()),
+        ("HOME".into(), home.path().into()),
+        ("TMPDIR".into(), home.path().into()),
+        ("FLORI_CACHE_DIR".into(), cache.path().into()),
+        ("FLORI_VIDEO_MODEL".into(), "gpt-6.3-astra".into()),
+    ];
+
+    let sub = "1\n00:00:01,000 --> 00:00:02,000\n{\"language\":\"zh\",\"sections\":[{\"start_ms\":0,\"heading\":\"参考字幕整理\",\"paragraphs\":[\"这里是整理后的段落。\"],\"keyframes\":[]}]}\n";
+    let job = fetched_job("zh", &[("subtitle", "subtitle.srt", sub)], &[]);
+    let mut spec = pipeline::read_job(job.path()).unwrap();
+    spec.ai.transcribe_tool = Some(pipeline::AiTool::Codex);
+    spec.ai.model_transcribe = Some("gpt-6.3-astra".into());
+    pipeline::write_json(&job.path().join(pipeline::JOB_FILE), &spec).unwrap();
+    let out = job.path().join("steps/02-video-transcribe.tmp");
+    fs::create_dir(&out).unwrap();
+    // fake codex echoes what follows ---FLORI-INPUT---, so pass a direct JSON output via fake/codex isn't needed if we check error on missing subtitles first.
+    let no_sub = fetched_job("zh", &[], &[]);
+    let mut no_sub_spec = pipeline::read_job(no_sub.path()).unwrap();
+    no_sub_spec.ai.transcribe_tool = Some(pipeline::AiTool::Codex);
+    no_sub_spec.ai.model_transcribe = Some("gpt-6.3-astra".into());
+    pipeline::write_json(&no_sub.path().join(pipeline::JOB_FILE), &no_sub_spec).unwrap();
+    let no_sub_out = no_sub.path().join("steps/02-video-transcribe.tmp");
+    fs::create_dir(&no_sub_out).unwrap();
+    let err = transcribe_with(no_sub.path(), &no_sub_out, &env)
+        .await
+        .unwrap_err();
+    assert_eq!(err.exit, pipeline::StepExit::Permanent);
+    assert!(err.message.contains("agy"), "{}", err.message);
+
+    // Replace codex on PATH with a minimal fake returning valid transcript JSON.
+    use std::os::unix::fs::PermissionsExt;
+    let bin = tempfile::tempdir().unwrap();
+    let codex = bin.path().join("codex");
+    fs::write(
+        &codex,
+        "#!/bin/sh\nout=''\nprev=''\nfor a in \"$@\"; do\n  if [ \"$prev\" = '--output-last-message' ]; then out=\"$a\"; fi\n  prev=\"$a\"\ndone\ncat > /dev/null\nprintf '%s\\n' '{\"language\":\"zh\",\"sections\":[{\"start_ms\":0,\"heading\":\"字幕校对节\",\"paragraphs\":[\"由 codex 整理。\"],\"keyframes\":[]}]}' > \"$out\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+    let codex_env = vec![
+        (
+            "PATH".into(),
+            format!(
+                "{}:{}:/usr/bin:/bin",
+                bin.path().display(),
+                fake_dir.display()
+            )
+            .into(),
+        ),
+        ("HOME".into(), home.path().into()),
+        ("TMPDIR".into(), home.path().into()),
+        ("FLORI_CACHE_DIR".into(), cache.path().into()),
+        ("FLORI_VIDEO_MODEL".into(), "gpt-6.3-astra".into()),
+    ];
+    transcribe_with(job.path(), &out, &codex_env).await.unwrap();
+    let manifest = pipeline::read_manifest(&out).unwrap();
+    assert_eq!(manifest.meta["tool"], text("codex"));
+    assert_eq!(manifest.meta["origin"], text("ai+subtitle"));
+    assert_eq!(manifest.meta["model"], text("gpt-6.3-astra"));
+    let transcript: Transcript = read_json(&out.join(TRANSCRIPT_JSON)).unwrap();
+    assert_eq!(transcript.sections[0].heading, "字幕校对节");
+}

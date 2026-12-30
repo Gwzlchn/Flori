@@ -217,9 +217,12 @@ pub struct FeedSubmit {
     /// 1-20 items.
     pub items: Vec<FeedPick>,
     pub translate: Option<TranslateMode>,
-    /// Optional AI tool override; omitted or null uses the server default.
+    /// Optional AI tool override for note and translate; omitted or null uses the server default.
     #[serde(default)]
     pub ai_tool: Option<AiTool>,
+    /// Optional AI tool override for video transcription; omitted or null uses the server default.
+    #[serde(default)]
+    pub transcribe_tool: Option<AiTool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -251,9 +254,12 @@ pub struct SubmitJob {
     pub collection_id: Option<i64>,
     /// Default `auto`.
     pub translate: Option<TranslateMode>,
-    /// Optional AI tool override; omitted or null uses the server default.
+    /// Optional AI tool override for note and translate; omitted or null uses the server default.
     #[serde(default)]
     pub ai_tool: Option<AiTool>,
+    /// Optional AI tool override for video transcription; omitted or null uses the server default.
+    #[serde(default)]
+    pub transcribe_tool: Option<AiTool>,
 }
 
 #[derive(Debug, Clone, Deserialize, IntoParams)]
@@ -430,9 +436,11 @@ pub struct SystemInfo {
     pub commit: String,
     /// Default AI tool and its configured models and probed CLI version.
     pub ai: AiSpec,
+    /// Default AI tool used by `video-transcribe`.
+    pub transcribe_tool: AiTool,
     /// All supported AI tools with their configured models and probed CLI versions.
     pub ai_tools: Vec<AiSpec>,
-    /// Model used by `video-transcribe` (via `agy`).
+    /// Model used by the default `video-transcribe` tool.
     pub video_model: String,
     /// Whether a Bilibili SESSDATA is configured. Says nothing about it still being valid.
     pub bili_login: bool,

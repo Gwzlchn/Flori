@@ -21,16 +21,19 @@ use super::{
     push_text,
 };
 use crate::{
-    ai::{self, Env, INPUT_MARKER},
+    ai::{self, Env, INPUT_MARKER, Image},
     pipeline::{
-        self, Manifest, MetaValue, PromptName, StepFailure, StepName, StepResult, clock,
+        self, AiTool, Manifest, MetaValue, PromptName, StepFailure, StepName, StepResult, clock,
         prior_step, step_file, write_json, write_manifest,
     },
     prompts::Prompt,
 };
 
 pub(super) const TRANSCRIPT_JSON: &str = "transcript.json";
-const DEFAULT_VIDEO_MODEL: &str = "gemini-helium-high";
+const DEFAULT_AGY_VIDEO_MODEL: &str = "gemini-helium-high";
+const DEFAULT_CODEX_VIDEO_MODEL: &str = "gpt-6.3-astra";
+const DEFAULT_CLAUDE_VIDEO_MODEL: &str = "claude-sonnet-5-5";
+const MAX_SAMPLED_FRAMES: usize = 16;
 /// 8-minute window: at 1 FPS this is 480 frames, safely under agy's 600-frame window cap.
 const WINDOW_MS: u64 = 480_000;
 /// A trailing sliver shorter than 90s merges into the previous window (max 570s < 600 frames).
@@ -45,6 +48,14 @@ const BOUNDARY_DRIFT_MS: u64 = 5_000;
 const MAX_REF_CHARS: usize = 16_000;
 /// `agy` read_file refuses files larger than 100 MB; keep headroom under that cap.
 const MAX_DIRECT_VIDEO_BYTES: u64 = 95_000_000;
+
+fn default_transcribe_model(tool: AiTool) -> &'static str {
+    match tool {
+        AiTool::Agy => DEFAULT_AGY_VIDEO_MODEL,
+        AiTool::Codex => DEFAULT_CODEX_VIDEO_MODEL,
+        AiTool::Claude => DEFAULT_CLAUDE_VIDEO_MODEL,
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -81,8 +92,10 @@ pub(crate) async fn transcribe_with(job_dir: &Path, out_dir: &Path, env: &Env) -
         })
         .collect();
     let video_size = fs::metadata(&video).map_or(0, |m| m.len());
-    let model =
-        env_value_in(env, "FLORI_VIDEO_MODEL").unwrap_or_else(|| DEFAULT_VIDEO_MODEL.to_owned());
+    let tool = job.ai.transcribe_tool.unwrap_or(AiTool::Agy);
+    let model = env_value_in(env, "FLORI_VIDEO_MODEL")
+        .or_else(|| job.ai.model_transcribe.clone())
+        .unwrap_or_else(|| default_transcribe_model(tool).to_owned());
     let instructions = Prompt::load(env, PromptName::VideoTranscribe)?.instructions();
     let cache_dir = env_value_in(env, "FLORI_CACHE_DIR").map(PathBuf::from);
     if let Some(dir) = &cache_dir {
@@ -90,7 +103,8 @@ pub(crate) async fn transcribe_with(job_dir: &Path, out_dir: &Path, env: &Env) -
     }
 
     let windows = plan_windows(duration_ms);
-    let slice_clips = windows.len() > 1 || video_size > MAX_DIRECT_VIDEO_BYTES;
+    let slice_clips =
+        tool == AiTool::Agy && (windows.len() > 1 || video_size > MAX_DIRECT_VIDEO_BYTES);
     let mut all_sections: Vec<TranscriptSection> = Vec::new();
     let mut lang_chars: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, &(start_ms, end_ms)) in windows.iter().enumerate() {
@@ -105,6 +119,7 @@ pub(crate) async fn transcribe_with(job_dir: &Path, out_dir: &Path, env: &Env) -
         let ref_text = window_ref_text(&ref_cues, start_ms, end_ms, offset_ms);
         let output = transcribe_window(
             env,
+            tool,
             &model,
             &instructions,
             &title,
@@ -155,6 +170,7 @@ pub(crate) async fn transcribe_with(job_dir: &Path, out_dir: &Path, env: &Env) -
     let origin = if has_ref_subs { "ai+subtitle" } else { "ai" };
     let meta = BTreeMap::from([
         ("origin".into(), MetaValue::Text(origin.into())),
+        ("tool".into(), MetaValue::Text(tool.as_str().into())),
         ("language".into(), MetaValue::Text(language)),
         ("model".into(), MetaValue::Text(model)),
         ("windows".into(), MetaValue::Int(windows.len() as i64)),
@@ -264,6 +280,7 @@ pub(super) fn window_ref_text(
 #[allow(clippy::too_many_arguments)]
 async fn transcribe_window(
     env: &Env,
+    tool: AiTool,
     model: &str,
     instructions: &str,
     title: &str,
@@ -277,29 +294,21 @@ async fn transcribe_window(
     cache_dir: Option<&Path>,
     label: &str,
 ) -> Result<WindowOutput, StepFailure> {
+    if tool != AiTool::Agy && ref_text.trim().is_empty() {
+        return Err(StepFailure::permanent(format!(
+            "{tool} CLI 暂不支持无字幕视频原声直读,请将转写引擎设为 agy"
+        )));
+    }
     let clip_dur_ms = end_ms.saturating_sub(start_ms);
     let ref_block = if ref_text.is_empty() {
         String::new()
     } else {
         format!("\n\n参考字幕(仅供辅助定位和校对,以原声与画面为准):\n{ref_text}")
     };
-    let payload = if slice_clips {
-        format!(
-            "视频标题: {title}\n文件: video.mp4\nStartTime: 0\nEndTime: {clip_dur_ms}\n片段时长: 00:00 - {} (对应全片 {} - {}){ref_block}",
-            clock(clip_dur_ms),
-            clock(start_ms),
-            clock(end_ms)
-        )
-    } else {
-        format!(
-            "视频标题: {title}\n文件: video.mp4\nStartTime: {start_ms}\nEndTime: {end_ms}\n时间窗: {} - {}{ref_block}",
-            clock(start_ms),
-            clock(end_ms)
-        )
-    };
     let cache_path = cache_dir.map(|dir| {
         let mut hash = Sha256::new();
         for piece in [
+            tool.as_str(),
             instructions,
             model,
             &start_ms.to_string(),
@@ -325,23 +334,66 @@ async fn transcribe_window(
         return Ok(valid);
     }
 
-    let _scratch = if slice_clips {
+    let _scratch: Option<ClipScratch>;
+    let payload;
+    let media_path: Option<PathBuf>;
+    let sampled_images: Vec<Image>;
+    let (val_start, val_end, val_dur);
+
+    if tool == AiTool::Agy {
+        if slice_clips {
+            let dir = ClipScratch::new()?;
+            let clip_path = dir.0.join("clip.mp4");
+            slice_window_clip(env, video, start_ms, clip_dur_ms, &clip_path).await?;
+            media_path = Some(clip_path);
+            _scratch = Some(dir);
+            payload = format!(
+                "视频标题: {title}\n文件: video.mp4\nStartTime: 0\nEndTime: {clip_dur_ms}\n片段时长: 00:00 - {} (对应全片 {} - {}){ref_block}",
+                clock(clip_dur_ms),
+                clock(start_ms),
+                clock(end_ms)
+            );
+            (val_start, val_end, val_dur) = (0, clip_dur_ms, clip_dur_ms);
+        } else {
+            _scratch = None;
+            media_path = Some(video.to_path_buf());
+            payload = format!(
+                "视频标题: {title}\n文件: video.mp4\nStartTime: {start_ms}\nEndTime: {end_ms}\n时间窗: {} - {}{ref_block}",
+                clock(start_ms),
+                clock(end_ms)
+            );
+            (val_start, val_end, val_dur) = (start_ms, end_ms, duration_ms);
+        }
+        sampled_images = Vec::new();
+    } else {
         let dir = ClipScratch::new()?;
-        let clip_path = dir.0.join("clip.mp4");
-        slice_window_clip(env, video, start_ms, clip_dur_ms, &clip_path).await?;
-        Some((dir, clip_path))
-    } else {
-        None
-    };
-    let media_path = _scratch.as_ref().map_or(video, |(_, path)| path.as_path());
-    let (val_start, val_end, val_dur) = if slice_clips {
-        (0, clip_dur_ms, clip_dur_ms)
-    } else {
-        (start_ms, end_ms, duration_ms)
-    };
+        let frames = sample_window_frames(env, video, start_ms, end_ms, &dir.0).await;
+        let frame_lines: Vec<String> = frames
+            .iter()
+            .enumerate()
+            .map(|(i, (ms, _))| format!("[{}] 采样画面 {} ({ms} ms)", i + 1, clock(*ms)))
+            .collect();
+        let frame_block = if frame_lines.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n采样画面:\n{}", frame_lines.join("\n"))
+        };
+        sampled_images = frames.into_iter().map(|(_, img)| img).collect();
+        _scratch = Some(dir);
+        media_path = None;
+        payload = format!(
+            "视频标题: {title}\n转写引擎: {tool}\nStartTime: {start_ms}\nEndTime: {end_ms}\n时间窗: {} - {}{frame_block}{ref_block}",
+            clock(start_ms),
+            clock(end_ms)
+        );
+        (val_start, val_end, val_dur) = (start_ms, end_ms, duration_ms);
+    }
 
     let ask = |feedback: &str| format!("{instructions}\n{feedback}{INPUT_MARKER}\n{payload}");
-    let reply = ai::complete_video(env, model, &ask(""), media_path, WINDOW_TIMEOUT).await?;
+    let reply = match &media_path {
+        Some(path) => ai::complete_video(env, model, &ask(""), path, WINDOW_TIMEOUT).await?,
+        None => ai::complete(env, tool, model, &ask(""), &sampled_images, WINDOW_TIMEOUT).await?,
+    };
     let mut output = match parse_and_validate(&reply, val_start, val_end, val_dur) {
         Ok(valid) => valid,
         Err(problem) => {
@@ -349,8 +401,22 @@ async fn transcribe_window(
             let feedback = format!(
                 "{FEEDBACK_MARKER}\n上一次输出没有通过校验:{problem}。请修正后重新输出完整严格 JSON。\n"
             );
-            let retry =
-                ai::complete_video(env, model, &ask(&feedback), media_path, WINDOW_TIMEOUT).await?;
+            let retry = match &media_path {
+                Some(path) => {
+                    ai::complete_video(env, model, &ask(&feedback), path, WINDOW_TIMEOUT).await?
+                }
+                None => {
+                    ai::complete(
+                        env,
+                        tool,
+                        model,
+                        &ask(&feedback),
+                        &sampled_images,
+                        WINDOW_TIMEOUT,
+                    )
+                    .await?
+                }
+            };
             parse_and_validate(&retry, val_start, val_end, val_dur).map_err(|p| {
                 StepFailure::retry(format!("{label}: reply failed validation twice: {p}"))
             })?
@@ -467,6 +533,69 @@ async fn slice_window_clip(
         )));
     }
     Ok(())
+}
+
+/// Best-effort sampling of evenly-spaced <=768px JPEGs for non-agy CLIs that cannot read mp4.
+async fn sample_window_frames(
+    env: &Env,
+    video: &Path,
+    start_ms: u64,
+    end_ms: u64,
+    out_dir: &Path,
+) -> Vec<(u64, Image)> {
+    let span = end_ms.saturating_sub(start_ms);
+    if span == 0 {
+        return Vec::new();
+    }
+    let path_env =
+        env_value_in(env, "PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
+    let lang_env = env_value_in(env, "LANG").unwrap_or_else(|| "C.UTF-8".into());
+    let count = ((span / 30_000) as usize).clamp(1, MAX_SAMPLED_FRAMES);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let ms = start_ms + (span * (2 * i as u64 + 1)) / (2 * count as u64);
+        let dst = out_dir.join(format!("sample-{i}.jpg"));
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-y",
+            "-ss",
+            &format!("{:.3}", ms as f64 / 1000.0),
+            "-i",
+        ])
+        .arg(video)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale='min(768,iw)':-2",
+            "-q:v",
+            "5",
+        ])
+        .arg(&dst)
+        .stdin(Stdio::null())
+        .env_clear()
+        .env("PATH", &path_env)
+        .env("LANG", &lang_env);
+        if let Some(tmpdir) = env_value_in(env, "TMPDIR") {
+            cmd.env("TMPDIR", tmpdir);
+        }
+        if let Ok(output) = cmd.output().await
+            && output.status.success()
+            && fs::metadata(&dst).is_ok_and(|m| m.len() > 0)
+        {
+            out.push((
+                ms,
+                Image {
+                    file: dst.clone(),
+                    shows: dst,
+                },
+            ));
+        }
+    }
+    out
 }
 
 pub(super) fn parse_and_validate(

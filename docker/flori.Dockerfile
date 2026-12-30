@@ -85,6 +85,7 @@ FROM tools AS app
 COPY target/release/flori /usr/local/bin/flori
 COPY frontend/dist /app/web
 COPY steps /app/steps
+COPY config /app/config
 COPY docker/claude.json /app/claude.json
 ENV FLORI_STATIC_DIR=/app/web \
     FLORI_STEPS_DIR=/app/steps

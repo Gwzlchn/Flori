@@ -23,12 +23,14 @@ pub(crate) fn config(root: &Path) -> Config {
         public_url: "http://nas.lan:8780".into(),
         vault_name: "flori".into(),
         ai_tool: AiTool::Claude,
+        transcribe_tool: AiTool::Agy,
         ai_models: BTreeMap::from([
             (
                 AiTool::Agy,
                 crate::ToolModels {
                     note: "agy-note".into(),
                     translate: "agy-translate".into(),
+                    transcribe: "agy-video".into(),
                 },
             ),
             (
@@ -36,6 +38,7 @@ pub(crate) fn config(root: &Path) -> Config {
                 crate::ToolModels {
                     note: "codex-note".into(),
                     translate: "codex-translate".into(),
+                    transcribe: "codex-video".into(),
                 },
             ),
             (
@@ -43,10 +46,10 @@ pub(crate) fn config(root: &Path) -> Config {
                 crate::ToolModels {
                     note: "model-note".into(),
                     translate: "model-translate".into(),
+                    transcribe: "claude-video".into(),
                 },
             ),
         ]),
-        agy_model_video: "agy-video".into(),
         bili_sessdata: None,
         claude_oauth_token: None,
         codex_home: None,
@@ -137,6 +140,8 @@ impl World {
             &self.config,
             self.config.ai_tool,
             "1.0",
+            self.config.transcribe_tool,
+            "1.6.6",
             self.domain_id,
             None,
             translate,
@@ -672,6 +677,8 @@ async fn ai_credentials_reach_only_ai_steps() {
             config,
             config.ai_tool,
             "1.0",
+            config.transcribe_tool,
+            "1.6.6",
             domain,
             None,
             TranslateMode::Auto,

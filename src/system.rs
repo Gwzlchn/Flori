@@ -38,15 +38,19 @@ pub async fn get_system(State(s): State<AppState>) -> Result<Json<SystemInfo>, E
             tool,
             model_note: models.note.clone(),
             model_translate: models.translate.clone(),
+            model_transcribe: Some(models.transcribe.clone()),
             cli_version: tools.cli_version(tool).to_owned(),
+            transcribe_tool: None,
+            transcribe_cli_version: None,
         }
     };
     Ok(Json(SystemInfo {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         commit: COMMIT.to_owned(),
         ai: ai_spec(config.ai_tool),
+        transcribe_tool: config.transcribe_tool,
         ai_tools: AiTool::ALL.into_iter().map(ai_spec).collect(),
-        video_model: config.agy_model_video.clone(),
+        video_model: config.transcribe_model(config.transcribe_tool).to_owned(),
         bili_login: config.bili_sessdata.is_some(),
         proxy: config.proxy.is_some(),
         ytdlp_version: tools.ytdlp_version.clone(),

@@ -25,20 +25,13 @@ services:
       # FLORI_VIDEO_PROXY.
       FLORI_PROXY: http://host.docker.internal:11081
       FLORI_VIDEO_PROXY: http://host.docker.internal:7897
-      FLORI_AI_TOOL: agy
-      FLORI_AGY_MODEL_NOTE: gemini-4-carbon-high
-      FLORI_AGY_MODEL_TRANSLATE: gemini-helium-high
-      FLORI_AGY_MODEL_VIDEO: gemini-helium-high
-      FLORI_CODEX_MODEL_NOTE: gpt-6.3-astra
-      FLORI_CODEX_MODEL_TRANSLATE: gpt-6-luna
-      FLORI_CLAUDE_MODEL_NOTE: claude-opus-5-5
-      FLORI_CLAUDE_MODEL_TRANSLATE: claude-sonnet-5-5
       CODEX_HOME: /home/flori/.codex
       FLORI_WEB_USER: ${FLORI_WEB_USER:?}
       FLORI_WEB_PASSWORD: ${FLORI_WEB_PASSWORD:?}
       FLORI_BILI_SESSDATA: ${BILI_SESSDATA:-}
     volumes:
       - ${FLORI_DATA_DIR:?}:/data
+      - ../config/ai.json:/app/config/ai.json:ro
       # Writable HOME for yt-dlp caches and the CLI's own .claude.json; never the host one.
       - ${FLORI_DATA_DIR:?}/home:/home/flori
       # Shared logins with the host CLIs. Mount directories, not single files: token refresh

@@ -1,0 +1,21 @@
+{
+  "note_tool": "codex",
+  "transcribe_tool": "agy",
+  "tools": {
+    "agy": {
+      "note": "gemini-4-carbon-high",
+      "translate": "gemini-helium-high",
+      "transcribe": "gemini-helium-high"
+    },
+    "codex": {
+      "note": "gpt-6.3-astra",
+      "translate": "gpt-6-luna",
+      "transcribe": "gpt-6.3-astra"
+    },
+    "claude": {
+      "note": "claude-opus-5-5",
+      "translate": "claude-sonnet-5-5",
+      "transcribe": "claude-sonnet-5-5"
+    }
+  }
+}

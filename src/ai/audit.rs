@@ -61,9 +61,15 @@ impl CallLog {
             .unwrap_or_else(|| "0".into());
         // ai/ sits in the job directory, beside job.json.
         let job_dir = dir.parent().unwrap_or(&dir).to_owned();
-        let cli_version = pipeline::read_job(&job_dir)
-            .ok()
-            .map(|job| job.ai.cli_version);
+        let cli_version = pipeline::read_job(&job_dir).ok().and_then(|job| {
+            if job.ai.tool == tool {
+                Some(job.ai.cli_version)
+            } else if job.ai.transcribe_tool == Some(tool) {
+                job.ai.transcribe_cli_version
+            } else {
+                None
+            }
+        });
         let shown: Vec<String> = images
             .iter()
             .map(|i| relative(&job_dir, &i.shows))

@@ -1109,11 +1109,33 @@
           "model_note": {
             "type": "string"
           },
+          "model_transcribe": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "model_translate": {
             "type": "string"
           },
           "tool": {
             "$ref": "#/components/schemas/AiTool"
+          },
+          "transcribe_cli_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transcribe_tool": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AiTool"
+              }
+            ]
           }
         },
         "additionalProperties": false
@@ -1382,7 +1404,7 @@
               },
               {
                 "$ref": "#/components/schemas/AiTool",
-                "description": "Optional AI tool override; omitted or null uses the server default."
+                "description": "Optional AI tool override for note and translate; omitted or null uses the server default."
               }
             ]
           },
@@ -1392,6 +1414,17 @@
               "$ref": "#/components/schemas/FeedPick"
             },
             "description": "1-20 items."
+          },
+          "transcribe_tool": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AiTool",
+                "description": "Optional AI tool override for video transcription; omitted or null uses the server default."
+              }
+            ]
           },
           "translate": {
             "oneOf": [
@@ -1950,7 +1983,7 @@
               },
               {
                 "$ref": "#/components/schemas/AiTool",
-                "description": "Optional AI tool override; omitted or null uses the server default."
+                "description": "Optional AI tool override for note and translate; omitted or null uses the server default."
               }
             ]
           },
@@ -1964,6 +1997,17 @@
           "domain_id": {
             "type": "integer",
             "format": "int64"
+          },
+          "transcribe_tool": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AiTool",
+                "description": "Optional AI tool override for video transcription; omitted or null uses the server default."
+              }
+            ]
           },
           "translate": {
             "oneOf": [
@@ -1989,6 +2033,7 @@
           "version",
           "commit",
           "ai",
+          "transcribe_tool",
           "ai_tools",
           "video_model",
           "bili_login",
@@ -2061,6 +2106,10 @@
           "proxy": {
             "type": "boolean"
           },
+          "transcribe_tool": {
+            "$ref": "#/components/schemas/AiTool",
+            "description": "Default AI tool used by `video-transcribe`."
+          },
           "vault_name": {
             "type": "string"
           },
@@ -2069,7 +2118,7 @@
           },
           "video_model": {
             "type": "string",
-            "description": "Model used by `video-transcribe` (via `agy`)."
+            "description": "Model used by the default `video-transcribe` tool."
           },
           "weekly_goal": {
             "type": "integer",

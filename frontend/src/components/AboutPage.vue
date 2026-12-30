@@ -45,11 +45,11 @@ const cards = computed((): { heading: string; rows: Row[] }[] => {
     { heading: "版本与 AI", rows: [
       { label: "版本", text: `v${system.version}` },
       { label: "构建提交", text: system.commit },
-      { label: "默认 AI 工具", text: system.ai.tool },
-      { label: "视频转写模型", text: system.video_model },
+      { label: "默认笔记引擎", text: system.ai.tool },
+      { label: "默认转写引擎", text: `${system.transcribe_tool} · ${system.video_model}` },
       ...system.ai_tools.flatMap((t) => [
         { label: `${t.tool} CLI`, text: t.cli_version },
-        { label: `${t.tool} 模型`, text: `笔记 ${t.model_note} · 翻译 ${t.model_translate}` },
+        { label: `${t.tool} 模型`, text: `笔记 ${t.model_note} · 翻译 ${t.model_translate}${t.model_transcribe ? ` · 转写 ${t.model_transcribe}` : ""}` },
       ]),
     ] },
     { heading: "来源与工具", rows: [

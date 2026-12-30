@@ -299,6 +299,8 @@ pub async fn create_jobs(
     config: &Config,
     ai_tool: AiTool,
     cli_version: &str,
+    transcribe_tool: AiTool,
+    transcribe_cli_version: &str,
     domain_id: i64,
     collection_id: Option<i64>,
     translate: TranslateMode,
@@ -367,6 +369,7 @@ pub async fn create_jobs(
             .await?;
         }
         let models = config.models(ai_tool);
+        let is_video = pipeline == Pipeline::Video;
         let spec = JobSpec {
             job_id: id,
             pipeline,
@@ -378,7 +381,11 @@ pub async fn create_jobs(
                 tool: ai_tool,
                 model_note: models.note.clone(),
                 model_translate: models.translate.clone(),
+                model_transcribe: is_video
+                    .then(|| config.transcribe_model(transcribe_tool).to_owned()),
                 cli_version: cli_version.to_owned(),
+                transcribe_tool: is_video.then_some(transcribe_tool),
+                transcribe_cli_version: is_video.then(|| transcribe_cli_version.to_owned()),
             },
             created: created.clone(),
             public_url: config.public_url.clone(),

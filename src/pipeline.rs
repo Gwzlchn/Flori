@@ -386,7 +386,13 @@ pub struct AiSpec {
     pub tool: AiTool,
     pub model_note: String,
     pub model_translate: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_transcribe: Option<String>,
     pub cli_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcribe_tool: Option<AiTool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcribe_cli_version: Option<String>,
 }
 
 impl Platform {

@@ -21,7 +21,7 @@
 - SQLite 是任务侧唯一的结构化真相,SQLx 运行时查询,迁移只向前;表与列的准入见 [docs/scope.md](docs/scope.md)。
 - vault 只追加:发布后服务端不再改或删已发布内容。
 - NAS 常驻容器只有 flori、flori-dav。新增常驻容器或跨容器协议先问用户。
-- 配置只走环境变量。提示词的内置文本随代码,网页上的改写与领域要求存 SQLite,步骤不读库(契约 1"提示词")。密钥只在 `.local/secrets.env`,按名注入各服务;`flori` 与 `flori-dav` 都拿不到 AK,`flori` 拿不到 WebDAV 口令。
+- 配置默认走 `config/ai.json` 与环境变量;环境变量可覆盖默认引擎与模型。提示词的内置文本随代码,网页上的改写与领域要求存 SQLite,步骤不读库(契约 1"提示词")。密钥只在 `.local/secrets.env`,按名注入各服务;`flori` 与 `flori-dav` 都拿不到 AK,`flori` 拿不到 WebDAV 口令。
 
 ## 工作方式
 
