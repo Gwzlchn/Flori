@@ -285,8 +285,8 @@ pub(super) async fn fetch_with(job_dir: &Path, out_dir: &Path, env: &FetchEnv) -
     sub_langs.extend(ai_langs.iter().map(|l| format!("ai-{l}")));
 
     // Subtitles are best effort in a second run: a failed subtitle request (429 from YouTube's
-    // timedtext, Bilibili's subtitle JSON) must not cost the video; whisper covers it.
-    // Manual subtitles and Bilibili AI tracks only. YouTube auto captions are worse than whisper.
+    // timedtext, Bilibili's subtitle JSON) must not cost the video; video-transcribe reads the
+    // video directly. Manual subtitles and Bilibili AI tracks only; skip YouTube auto captions.
     // Subtitles go straight to out_dir: they are small and fetched again on every attempt.
     let mut subtitles = ytdlp(&out_dir.join("video.%(ext)s"));
     subtitles

@@ -98,7 +98,7 @@ fn text_join_spaces_only_between_latin_words() {
     push_text(&mut out, "Rust");
     push_text(&mut out, "");
     assert_eq!(out, "Hello world你好世界。Rust");
-    // whisper.py cuts Chinese after punctuation only where an ideograph follows, so the pieces
+    // Chinese fragments without spaces between punctuation and a following ideograph or digit
     // join back into the same text.
     let mut zh = String::from("仅用19个交易日,");
     push_text(&mut zh, "吃进1,300万股。");
@@ -200,13 +200,13 @@ fn subtitles_follow_the_original_language() {
             files(&["subtitle.srt=hello", "video.mp4"])
         )
     );
-    // Only a Chinese track of an English video: whisper transcribes, the track translates.
+    // Only a Chinese track of an English video: video-transcribe reads the video, the track translates.
     let translation_only = (
         kept(None, true, &[], &[]),
         files(&["subtitle_zh.srt=你好", "video.mp4"]),
     );
     assert_eq!(keep(Some("en"), &[("zh-Hans", "你好")]), translation_only);
-    // A German original without a German track: English is not a fallback, whisper transcribes.
+    // A German original without a German track: English is not a fallback, video-transcribe reads the video.
     let de = [("en", "hello"), ("zh-Hans", "你好")];
     assert_eq!(keep(Some("de"), &de), translation_only);
     // A German original takes its own track.
@@ -704,7 +704,7 @@ impl FetchRun {
     }
 
     /// The fake t2s.py runs logged, one per line.
-    fn whisper_log(&self) -> String {
+    fn t2s_log(&self) -> String {
         fs::read_to_string(self.job.path().join("steps/fake-t2s.log")).unwrap_or_default()
     }
 
@@ -846,7 +846,7 @@ async fn original_language_picks_the_transcript_and_chinese_becomes_the_translat
             candidates: (&[("en", "hello"), ("zh", "你好")], &[]),
             sub_langs: "zh.*,en.*",
         },
-        // No English track: whisper transcribes, the Chinese track is still the translation.
+        // No English track: video-transcribe reads the video, the Chinese track is still the translation.
         Case {
             platform: "youtube",
             id: "video-lang-en-subs-zh",
@@ -961,7 +961,7 @@ async fn chinese_titles_and_tracks_become_simplified() {
     );
     assert_eq!(srt(&run, "manual_subtitle_zh.srt"), "这个标题");
     assert_eq!(srt(&run, "manual_subtitle_en.srt"), "hello");
-    assert_eq!(run.whisper_log(), "t2s\n");
+    assert_eq!(run.t2s_log(), "t2s\n");
     assert_eq!(
         names(&run.out()),
         [
@@ -983,7 +983,7 @@ async fn chinese_titles_and_tracks_become_simplified() {
     let run = FetchRun::new("youtube", "video-title-ja-subs-404", None);
     run.run().await.unwrap();
     assert_eq!(run.manifest().title.as_deref(), Some("東京の標題"));
-    assert_eq!(run.whisper_log(), "");
+    assert_eq!(run.t2s_log(), "");
 }
 
 #[test]
@@ -1273,7 +1273,6 @@ async fn agy_transcribe_uses_reference_subs_and_caches_and_keeps_manual_zh() {
         ("HOME".into(), home.path().into()),
         ("TMPDIR".into(), home.path().into()),
         ("FLORI_CACHE_DIR".into(), cache.path().into()),
-        ("FLORI_VIDEO_MODEL".into(), "gemini-helium-high".into()),
     ];
 
     let en = "1\n00:00:06,586 --> 00:00:09,630\nFAKE_VIDEO_TRANSCRIPT FAKE_VIDEO_EN\n";
@@ -1320,7 +1319,6 @@ async fn agy_transcribe_reasks_once_on_invalid_json() {
         ("HOME".into(), home.path().into()),
         ("TMPDIR".into(), home.path().into()),
         ("FLORI_CACHE_DIR".into(), cache.path().into()),
-        ("FLORI_VIDEO_MODEL".into(), "gemini-helium-high".into()),
     ];
     let sub = "1\n00:00:01,000 --> 00:00:02,000\nFAKE_VIDEO_TRANSCRIPT FAKE_VIDEO_BAD_ONCE\n";
     let job = fetched_job("zh", &[("subtitle", "subtitle.srt", sub)], &[]);
@@ -1415,7 +1413,6 @@ async fn multi_window_transcribe_slices_clips_and_shifts_timestamps() {
         ("HOME".into(), home.path().into()),
         ("TMPDIR".into(), home.path().into()),
         ("FLORI_CACHE_DIR".into(), cache.path().into()),
-        ("FLORI_VIDEO_MODEL".into(), "gemini-helium-high".into()),
     ];
 
     let sub = "1\n00:00:01,000 --> 00:00:02,000\nFAKE_VIDEO_TRANSCRIPT\n\n\
@@ -1456,7 +1453,6 @@ async fn codex_transcribe_refines_reference_subs_and_rejects_missing_subs() {
         ("HOME".into(), home.path().into()),
         ("TMPDIR".into(), home.path().into()),
         ("FLORI_CACHE_DIR".into(), cache.path().into()),
-        ("FLORI_VIDEO_MODEL".into(), "gpt-6.3-astra".into()),
     ];
 
     let sub = "1\n00:00:01,000 --> 00:00:02,000\n{\"language\":\"zh\",\"sections\":[{\"start_ms\":0,\"heading\":\"参考字幕整理\",\"paragraphs\":[\"这里是整理后的段落。\"],\"keyframes\":[]}]}\n";
@@ -1504,7 +1500,6 @@ async fn codex_transcribe_refines_reference_subs_and_rejects_missing_subs() {
         ("HOME".into(), home.path().into()),
         ("TMPDIR".into(), home.path().into()),
         ("FLORI_CACHE_DIR".into(), cache.path().into()),
-        ("FLORI_VIDEO_MODEL".into(), "gpt-6.3-astra".into()),
     ];
     transcribe_with(job.path(), &out, &codex_env).await.unwrap();
     let manifest = pipeline::read_manifest(&out).unwrap();

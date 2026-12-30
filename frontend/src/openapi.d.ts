@@ -68,6 +68,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/collections/{id}/feed/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["sync_feed"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/domains": {
         parameters: {
             query?: never;
@@ -378,6 +394,11 @@ export interface components {
              */
             cost_usd?: number | null;
             /**
+             * Format: double
+             * @description Provider-reported cost when present, otherwise estimated from `config/ai.json` pricing.
+             */
+            estimated_cost_usd?: number;
+            /**
              * Format: int64
              * @description Total input tokens (uncached + cache_read + cache_write).
              */
@@ -459,7 +480,11 @@ export interface components {
         /** @enum {string} */
         ErrorCode: "invalid_url" | "invalid_name" | "invalid_request" | "not_found" | "conflict" | "upstream";
         Feed: {
+            auto: boolean;
             kind: components["schemas"]["FeedKind"];
+            last_checked?: string | null;
+            last_error?: string | null;
+            translate: components["schemas"]["TranslateMode"];
             /** @description Normalized URL. */
             url: string;
         };
@@ -503,6 +528,11 @@ export interface components {
             created: components["schemas"]["FeedPicked"][];
             /** @description Items that already had a job in this collection. */
             skipped: components["schemas"]["FeedPicked"][];
+        };
+        FeedSyncResult: {
+            baseline_seeded: boolean;
+            collection: components["schemas"]["Collection"];
+            created: components["schemas"]["FeedPicked"][];
         };
         Health: {
             version: string;
@@ -625,8 +655,10 @@ export interface components {
          * @enum {string}
          */
         PromptName: "video-transcribe" | "note-video" | "note-arxiv" | "note-images" | "translate";
-        /** @description `url: null` unbinds the feed. */
+        /** @description `url: null` unbinds the feed and clears auto-subscription state. */
         SetFeed: {
+            auto?: boolean | null;
+            translate?: null | components["schemas"]["TranslateMode"];
             url?: string | null;
         };
         /**
@@ -640,6 +672,7 @@ export interface components {
         StepInfo: {
             /** @description The step's AI CLI calls over all attempts, oldest first, from `ai/` (contract 1). */
             ai_calls: components["schemas"]["AiCall"][];
+            ai_usage?: null | components["schemas"]["AiUsage"];
             /** Format: int32 */
             attempts: number;
             /** @description Last stderr line of the failed attempt. */
@@ -984,6 +1017,59 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    sync_feed: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FeedSyncResult"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            502: {
                 headers: {
                     [name: string]: unknown;
                 };

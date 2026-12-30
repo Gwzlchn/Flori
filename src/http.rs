@@ -1,7 +1,7 @@
 //! Routes, Basic Auth, static files with SPA fallback, job file preview with Range, feed listing.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     io,
     io::SeekFrom,
     sync::{Arc, PoisonError},
@@ -42,20 +42,24 @@ use crate::{
     Config,
     api::{
         AiCall, ApiError, Collection, Domain, DomainPrompt, ErrorCode, FeedList, FeedPicked,
-        FeedQuery, FeedSubmit, FeedSubmitResult, Health, JobDetail, JobFile, JobRef, JobSummary,
-        JobsQuery, LogChunk, LogQuery, NewCollection, NewDomain, PromptInfo, SetFeed, SetPrompt,
-        StepStatus, SubmitJob,
+        FeedQuery, FeedSubmit, FeedSubmitResult, FeedSyncResult, Health, JobDetail, JobFile,
+        JobRef, JobSummary, JobsQuery, LogChunk, LogQuery, NewCollection, NewDomain, PromptInfo,
+        SetFeed, SetPrompt, StepStatus, SubmitJob,
     },
     db::{self, conflict, job_dir, not_found},
     exec::{self, ExecHandle, Stop},
     pipeline::{
-        FeedKind, MetaValue, PromptName, StepName, TranslateMode, feed_kind_arg, parse_feed,
-        parse_source, read_job, read_manifest, step_dir_name, video_source,
+        FeedKind, MetaValue, PromptName, Source, StepName, TranslateMode, feed_kind_arg,
+        parse_feed, parse_source, read_job, read_manifest, step_dir_name, video_source,
     },
     prompts,
 };
 
 const FEED_TIMEOUT: Duration = Duration::from_secs(60);
+const FEED_SYNC_LIMIT: u32 = 30;
+const FEED_SYNC_BATCH: usize = 5;
+const FEED_STARTUP_DELAY: Duration = Duration::from_secs(15);
+const FEED_COLLECTION_GAP: Duration = Duration::from_secs(12);
 /// Least time between the starts of two feed refreshes, so a page that keeps requesting the feed
 /// cannot hammer Bilibili with the user's SESSDATA. Counting from the start also covers a
 /// refresh whose client went away mid-run.
@@ -92,7 +96,12 @@ pub struct AppState {
 #[derive(Clone, Default)]
 pub struct FeedRefresh(Arc<Mutex<Option<Instant>>>);
 
+#[cfg(test)]
 pub fn router(state: AppState) -> Router {
+    router_with_refresh(state, FeedRefresh::default())
+}
+
+pub fn router_with_refresh(state: AppState, refresh: FeedRefresh) -> Router {
     let credentials = format!("{}:{}", state.config.web_user, state.config.web_password);
     let auth = Auth::new(&credentials);
     let web = ServeDir::new(&state.config.static_dir)
@@ -113,6 +122,7 @@ pub fn router(state: AppState) -> Router {
             axum::routing::delete(delete_collection),
         )
         .route("/api/collections/{id}/feed", put(set_feed).get(list_feed))
+        .route("/api/collections/{id}/feed/sync", post(sync_feed))
         .route("/api/collections/{id}/feed/jobs", post(submit_feed))
         .route("/api/jobs", get(list_jobs).post(submit_job))
         .route("/api/jobs/{id}", get(get_job))
@@ -130,7 +140,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/", any(no_route))
         .route("/api/{*rest}", any(no_route))
         .fallback_service(web)
-        .layer(Extension(FeedRefresh::default()))
+        .layer(Extension(refresh))
         .layer(middleware::from_fn_with_state(auth, basic_auth))
         // Added after the auth layer, so it is the one route without it.
         .route("/api/health", get(health))
@@ -629,7 +639,9 @@ pub async fn set_feed(
             Some(normal)
         }
     };
-    Ok(Json(db::set_feed(&s.db, id, url.as_deref()).await??))
+    Ok(Json(
+        db::set_feed(&s.db, id, url.as_deref(), body.auto, body.translate).await??,
+    ))
 }
 
 #[utoipa::path(
@@ -663,7 +675,21 @@ pub async fn list_feed(
         return Err(conflict(&format!("feed was just refreshed; try again in {wait}s")).into());
     }
     *last = Some(Instant::now());
-    let mut list = run_feed(&s.config, feed.kind, &feed.url, limit).await?;
+    let mut list = match run_feed(&s.config, feed.kind, &feed.url, limit).await {
+        Ok(list) => list,
+        Err(err) => {
+            let _ = db::record_feed_error(&s.db, id, &db::now(), &err.message).await;
+            return Err(err.into());
+        }
+    };
+    let seed = if feed.auto && db::get_feed_baseline(&s.db, id).await?.is_none() {
+        Some(db::dedupe_baseline(
+            list.items.iter().map(|i| i.source_id.clone()),
+        ))
+    } else {
+        None
+    };
+    let _ = db::record_feed_ok(&s.db, id, &db::now(), seed.as_deref()).await;
     // Every job is read; a personal library is small enough for that.
     let jobs = db::list_jobs(&s.db, u32::MAX).await?;
     for item in &mut list.items {
@@ -679,6 +705,244 @@ pub async fn list_feed(
             });
     }
     Ok(Json(list))
+}
+
+#[utoipa::path(
+    post, path = "/api/collections/{id}/feed/sync", params(("id" = i64, Path)),
+    responses(
+        (status = 200, body = FeedSyncResult), (status = 400, body = ApiError), (status = 404, body = ApiError),
+        (status = 409, body = ApiError), (status = 502, body = ApiError)
+    )
+)]
+pub async fn sync_feed(
+    State(s): State<AppState>,
+    Extension(refresh): Extension<FeedRefresh>,
+    Id(id): Id,
+) -> Res<Json<FeedSyncResult>> {
+    let collection = db::get_collection(&s.db, id)
+        .await?
+        .ok_or_else(|| not_found("collection"))?;
+    if collection.feed.is_none() {
+        return Err(invalid("collection has no feed").into());
+    }
+    let Ok(mut last) = refresh.0.try_lock() else {
+        return Err(conflict("a feed refresh is already running").into());
+    };
+    if last.is_some_and(|started| started.elapsed() < FEED_INTERVAL) {
+        let wait = FEED_INTERVAL.as_secs_f32();
+        return Err(conflict(&format!("feed was just refreshed; try again in {wait}s")).into());
+    }
+    *last = Some(Instant::now());
+    Ok(Json(
+        sync_collection_feed(&s.db, &s.config, &s.exec, &collection).await?,
+    ))
+}
+
+/// Fetches a collection's feed and either seeds the anti-flood baseline (first sync) or enqueues
+/// up to `FEED_SYNC_BATCH` unseen valid videos ordered oldest-first. Caller must hold `FeedRefresh`.
+async fn sync_collection_feed(
+    db: &SqlitePool,
+    config: &Config,
+    exec: &ExecHandle,
+    collection: &Collection,
+) -> Res<FeedSyncResult> {
+    let feed = collection
+        .feed
+        .as_ref()
+        .ok_or_else(|| invalid("collection has no feed"))?;
+    let list = match run_feed(config, feed.kind, &feed.url, FEED_SYNC_LIMIT).await {
+        Ok(list) => list,
+        Err(err) => {
+            let _ = db::record_feed_error(db, collection.id, &db::now(), &err.message).await;
+            return Err(err.into());
+        }
+    };
+    let Some(seen) = db::get_feed_baseline(db, collection.id).await? else {
+        let baseline = db::dedupe_baseline(list.items.iter().map(|i| i.source_id.clone()));
+        db::record_feed_ok(db, collection.id, &db::now(), Some(&baseline)).await?;
+        let updated = db::get_collection(db, collection.id)
+            .await?
+            .ok_or_else(|| not_found("collection"))?;
+        return Ok(FeedSyncResult {
+            collection: updated,
+            created: Vec::new(),
+            baseline_seeded: true,
+        });
+    };
+    let mut seen_set: HashSet<&str> = seen.iter().map(String::as_str).collect();
+    let mut picked: Vec<Source> = Vec::new();
+    for item in &list.items {
+        if seen_set.contains(item.source_id.as_str()) {
+            continue;
+        }
+        let Some(source) = video_source(item.platform, &item.source_id) else {
+            continue;
+        };
+        if seen_set.insert(item.source_id.as_str()) {
+            picked.push(source);
+            if picked.len() >= FEED_SYNC_BATCH {
+                break;
+            }
+        }
+    }
+    // Reverse the newest-first slice so the batch is created oldest-first.
+    picked.reverse();
+    let mut created = Vec::new();
+    let mut new_ids = Vec::with_capacity(picked.len());
+    if !picked.is_empty() {
+        let tools = exec.tools();
+        let results = db::create_jobs(
+            db,
+            config,
+            db::JobAi {
+                note: (config.ai_tool, tools.cli_version(config.ai_tool)),
+                translate: (
+                    config.translate_tool,
+                    tools.cli_version(config.translate_tool),
+                ),
+                transcribe: (
+                    config.transcribe_tool,
+                    tools.cli_version(config.transcribe_tool),
+                ),
+            },
+            collection.domain_id,
+            Some(collection.id),
+            feed.translate,
+            &picked,
+        )
+        .await??;
+        for (source, result) in picked.into_iter().zip(results) {
+            new_ids.push(source.id.clone());
+            if let Ok(job) = result {
+                created.push(FeedPicked {
+                    platform: source.platform,
+                    source_id: source.id,
+                    job,
+                });
+            }
+        }
+        if !created.is_empty() {
+            exec.wake();
+        }
+    }
+    let next_baseline = if new_ids.is_empty() {
+        None
+    } else {
+        // Keep newest of the newly processed items at the front of the baseline window.
+        let newest_first: Vec<String> = new_ids.into_iter().rev().collect();
+        Some(db::merge_baseline(&seen, &newest_first))
+    };
+    db::record_feed_ok(db, collection.id, &db::now(), next_baseline.as_deref()).await?;
+    let updated = db::get_collection(db, collection.id)
+        .await?
+        .ok_or_else(|| not_found("collection"))?;
+    Ok(FeedSyncResult {
+        collection: updated,
+        created,
+        baseline_seeded: false,
+    })
+}
+
+fn is_feed_due(collection: &Collection, baseline: Option<&[String]>, interval: Duration) -> bool {
+    if baseline.is_none() {
+        return true;
+    }
+    let Some(checked) = collection
+        .feed
+        .as_ref()
+        .and_then(|f| f.last_checked.as_deref())
+    else {
+        return true;
+    };
+    let Ok(parsed) =
+        time::OffsetDateTime::parse(checked, &time::format_description::well_known::Rfc3339)
+    else {
+        return true;
+    };
+    let age = time::OffsetDateTime::now_utc() - parsed;
+    age.is_negative() || age >= time::Duration::try_from(interval).unwrap_or(time::Duration::MAX)
+}
+
+/// Spawns the single background auto-subscription loop. Disabled when `feed_interval_mins == 0`.
+pub fn spawn_feed_poller(
+    db: SqlitePool,
+    config: Arc<Config>,
+    exec: ExecHandle,
+    refresh: FeedRefresh,
+) {
+    if config.feed_interval_mins == 0 {
+        return;
+    }
+    let interval = Duration::from_secs(config.feed_interval_mins.saturating_mul(60));
+    tokio::spawn(async move {
+        tokio::time::sleep(FEED_STARTUP_DELAY).await;
+        poll_feeds(&db, &config, &exec, &refresh, interval, true).await;
+        loop {
+            tokio::time::sleep(interval).await;
+            poll_feeds(&db, &config, &exec, &refresh, interval, false).await;
+        }
+    });
+}
+
+async fn poll_feeds(
+    db: &SqlitePool,
+    config: &Config,
+    exec: &ExecHandle,
+    refresh: &FeedRefresh,
+    interval: Duration,
+    only_due: bool,
+) {
+    let collections = match db::list_auto_feed_collections(db).await {
+        Ok(list) => list,
+        Err(err) => {
+            eprintln!("flori: feed poller list failed: {err}");
+            return;
+        }
+    };
+    let targets: Vec<i64> = collections
+        .into_iter()
+        .filter(|(c, baseline)| !only_due || is_feed_due(c, baseline.as_deref(), interval))
+        .map(|(c, _)| c.id)
+        .collect();
+    for (idx, id) in targets.into_iter().enumerate() {
+        if idx > 0 {
+            tokio::time::sleep(FEED_COLLECTION_GAP).await;
+        }
+        let mut last = refresh.0.lock().await;
+        if let Some(started) = *last {
+            let elapsed = started.elapsed();
+            if elapsed < FEED_INTERVAL {
+                tokio::time::sleep(FEED_INTERVAL - elapsed).await;
+            }
+        }
+        let collection = match db::get_collection(db, id).await {
+            Ok(Some(c)) if c.feed.as_ref().is_some_and(|f| f.auto) => c,
+            Ok(_) => continue,
+            Err(err) => {
+                eprintln!("flori: feed poller load collection {id}: {err}");
+                continue;
+            }
+        };
+        *last = Some(Instant::now());
+        match sync_collection_feed(db, config, exec, &collection).await {
+            Ok(res) if res.baseline_seeded => {
+                eprintln!("flori: feed sync collection {id}: baseline seeded");
+            }
+            Ok(res) if !res.created.is_empty() => {
+                eprintln!(
+                    "flori: feed sync collection {id}: enqueued {} new item(s)",
+                    res.created.len()
+                );
+            }
+            Ok(_) => {}
+            Err(Error::Api(err)) => {
+                eprintln!("flori: feed sync collection {id} failed: {}", err.message);
+            }
+            Err(Error::Internal(err)) => {
+                eprintln!("flori: feed sync collection {id} failed: {err}");
+            }
+        }
+    }
 }
 
 async fn run_feed(
@@ -854,18 +1118,23 @@ pub async fn get_job(State(s): State<AppState>, Id(id): Id) -> Res<Json<JobDetai
     let mut steps = db::steps(&s.db, id).await?;
     let dir = job_dir(&s.config.data_dir, id);
     let (mut files, mut assets, mut note_file) = (BTreeMap::new(), BTreeMap::new(), None);
-    let mut calls = ai_calls(&dir);
+    let mut calls = ai_calls(&dir, &s.config.pricing);
     let mut ai_usage = crate::ai::usage::AiUsage::default();
     let mut has_usage = false;
     // Same merge as publish: in step order, later steps win.
     for step in &mut steps {
         step.ai_calls = calls.remove(step.name.as_str()).unwrap_or_default();
+        let mut step_usage = crate::ai::usage::AiUsage::default();
+        let mut step_has_usage = false;
         for call in &step.ai_calls {
             if let Some(usage) = &call.usage {
+                step_usage.add(usage);
+                step_has_usage = true;
                 ai_usage.add(usage);
                 has_usage = true;
             }
         }
+        step.ai_usage = step_has_usage.then_some(step_usage);
         if step.status != StepStatus::Succeeded {
             continue;
         }
@@ -929,7 +1198,10 @@ const AI_CALL_FILES: [&str; 5] = ["prompt.md", "call.json", "out.json", "out.txt
 
 /// The call records in the job's `ai/`, by step name, oldest first. One directory listing; files
 /// still being written (`.tmp`) and names that are no record are left out.
-fn ai_calls(job_dir: &std::path::Path) -> BTreeMap<String, Vec<AiCall>> {
+fn ai_calls(
+    job_dir: &std::path::Path,
+    pricing: &BTreeMap<String, crate::ai::usage::ModelPricing>,
+) -> BTreeMap<String, Vec<AiCall>> {
     let ai_dir = job_dir.join("ai");
     let mut found: BTreeMap<(String, u32, u32), AiCall> = BTreeMap::new();
     for entry in std::fs::read_dir(&ai_dir).into_iter().flatten().flatten() {
@@ -964,7 +1236,7 @@ fn ai_calls(job_dir: &std::path::Path) -> BTreeMap<String, Vec<AiCall>> {
     for ((step, _, _), mut call) in found {
         let rank = |path: &String| AI_CALL_FILES.iter().position(|kind| path.ends_with(kind));
         call.files.sort_by_key(rank);
-        let meta = crate::ai::usage::read_call_record(&ai_dir, &call.name);
+        let meta = crate::ai::usage::read_call_record(&ai_dir, &call.name, pricing);
         call.tool = meta.tool;
         call.model = meta.model;
         call.started = meta.started;

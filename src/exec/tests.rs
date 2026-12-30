@@ -51,6 +51,8 @@ pub(crate) fn config(root: &Path) -> Config {
                 },
             ),
         ]),
+        pricing: crate::ai::usage::builtin_pricing().clone(),
+        feed_interval_mins: 0,
         bili_sessdata: None,
         claude_oauth_token: None,
         codex_home: None,
@@ -362,7 +364,7 @@ async fn steps_get_only_whitelisted_env_and_outputs_reach_the_job() {
     ];
     assert_eq!(
         env("video-transcribe"),
-        with(&[&ai[..], &["FLORI_CACHE_DIR", "FLORI_VIDEO_MODEL"]].concat())
+        with(&[&ai[..], &["FLORI_CACHE_DIR"]].concat())
     );
     assert_eq!(env("note"), with(&ai));
     assert_eq!(

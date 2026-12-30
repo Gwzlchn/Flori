@@ -228,13 +228,6 @@ impl Inner {
                 {
                     env.extend(c.codex_home.iter().map(|h| ("CODEX_HOME", h.into())));
                 }
-                if name == StepName::VideoTranscribe {
-                    let model = job.ai.model_transcribe.clone().unwrap_or_else(|| {
-                        let tool = job.ai.transcribe_tool.unwrap_or(c.transcribe_tool);
-                        c.transcribe_model(tool).to_owned()
-                    });
-                    env.push(("FLORI_VIDEO_MODEL", model.into()));
-                }
                 // Outside the step directory, so failed attempts keep their calls' records.
                 let ai_log = job_dir.join("ai");
                 fs::create_dir_all(&ai_log)?;

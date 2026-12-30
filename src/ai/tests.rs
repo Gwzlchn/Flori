@@ -721,3 +721,23 @@ async fn agy_links_media_and_parses_stream_json_and_errors() {
         StepExit::Permanent
     );
 }
+
+#[test]
+fn link_or_copy_uses_regular_file_for_temp_dir_sources() {
+    let src_dir = tempfile::tempdir().unwrap();
+    let dst_dir = tempfile::tempdir().unwrap();
+    assert!(src_dir.path().starts_with(std::env::temp_dir()));
+    let src = src_dir.path().join("clip.mp4");
+    let dst = dst_dir.path().join("video.mp4");
+    fs::write(&src, b"clip-bytes").unwrap();
+
+    link_or_copy(&src, &dst).unwrap();
+
+    let meta = fs::symlink_metadata(&dst).unwrap();
+    assert!(
+        !meta.file_type().is_symlink(),
+        "temp_dir source must not create a symlink inside sandbox cwd"
+    );
+    assert!(meta.is_file());
+    assert_eq!(fs::read(&dst).unwrap(), b"clip-bytes");
+}

@@ -100,7 +100,7 @@ pub(crate) fn publish(job_dir: &Path, out_dir: &Path, vault_dir: &Path) -> StepR
     remove_dir_if_exists(&tmp)?;
     if target.exists() {
         // A crash after rename leaves our folder in place; anything else is never touched.
-        if !published_by(&target.join(&note_file), &job_key, &job_url) {
+        if !published_by(&target.join(&note_file), &job_key) {
             return Err(StepFailure::permanent(format!("{rel} already exists")));
         }
     } else {
@@ -237,11 +237,9 @@ fn source_fields(step: StepName, meta: &BTreeMap<String, MetaValue>) -> Vec<(&'s
             ),
         ],
         StepName::VideoTranscribe => {
-            let transcript = match (text("origin"), text("subtitle_kind")) {
-                (Some("ai"), _) => Some("ai"),
-                (Some("ai+subtitle"), _) => Some("ai+subtitle"),
-                (Some("whisper"), _) => Some("whisper"),
-                (Some("subtitle"), Some(kind @ ("manual" | "ai"))) => Some(kind),
+            let transcript = match text("origin") {
+                Some("ai") => Some("ai"),
+                Some("ai+subtitle") => Some("ai+subtitle"),
                 _ => None,
             };
             vec![("transcript", transcript.map(Value::from))]
@@ -387,8 +385,8 @@ fn frontmatter(
 
 /// Whether this job published the note at `path`: its frontmatter `job_id` is the job key. The
 /// key does not depend on FLORI_PUBLIC_URL or the integer id, both of which can change under a
-/// published note. Notes from before `job_id` have only `job_url` to compare.
-fn published_by(path: &Path, job_key: &str, job_url: &str) -> bool {
+/// published note.
+fn published_by(path: &Path, job_key: &str) -> bool {
     let Ok(text) = fs::read_to_string(path) else {
         return false;
     };
@@ -403,10 +401,7 @@ fn published_by(path: &Path, job_key: &str, job_url: &str) -> bool {
             .find_map(|line| line.strip_prefix(key)?.strip_prefix(": "))
             .and_then(|value| serde_json::from_str::<String>(value).ok())
     };
-    match field("job_id") {
-        Some(id) => id == job_key,
-        None => field("job_url").is_some_and(|url| url == job_url),
-    }
+    field("job_id").is_some_and(|id| id == job_key)
 }
 
 fn remove_dir_if_exists(dir: &Path) -> io::Result<()> {

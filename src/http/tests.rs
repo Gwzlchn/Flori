@@ -1527,7 +1527,14 @@ async fn feeds_bind_list_and_submit_in_batches() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body["feed"],
-        json!({"kind": "yt_channel", "url": "https://www.youtube.com/@demo/videos"})
+        json!({
+            "kind": "yt_channel",
+            "url": "https://www.youtube.com/@demo/videos",
+            "auto": false,
+            "translate": "auto",
+            "last_checked": null,
+            "last_error": null
+        })
     );
     let (status, _) = app
         .call(
@@ -1706,6 +1713,306 @@ async fn feed_refreshes_wait_out_the_interval() {
     assert_eq!(app.get(&feed).await.0, StatusCode::CONFLICT);
     after_interval().await;
     assert_eq!(app.get(&feed).await.0, StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn feed_auto_sync_seeds_enqueues_records_errors_and_resets() {
+    let dir = tempfile::tempdir().unwrap();
+    let steps_dir = dir.path().join("steps");
+    let state_file = dir.path().join("feed_state.txt");
+    fs::create_dir_all(&steps_dir).unwrap();
+    fs::write(&state_file, "initial").unwrap();
+    let script = format!(
+        r#"import json, pathlib, sys
+url = sys.argv[3]
+if "fail" in url:
+    print("sync upstream error", file=sys.stderr)
+    sys.exit(20)
+mode = pathlib.Path({:?}).read_text().strip()
+if mode == "initial":
+    ids = ["oldvideo001", "oldvideo002"]
+elif mode == "seven_new":
+    ids = ["newvideo001", "newvideo002", "newvideo003", "newvideo004", "newvideo005", "newvideo006", "newvideo007", "oldvideo001", "oldvideo002"]
+else:
+    ids = ["oldvideo001", "oldvideo002"]
+items = [{{"platform": "youtube", "source_id": i, "title": i, "published": "2026-11-01", "duration_s": 60}} for i in ids]
+print(json.dumps({{"title": "auto test", "items": items}}))
+"#,
+        state_file.display().to_string()
+    );
+    fs::write(steps_dir.join("feed.py"), script).unwrap();
+
+    let mut cfg = config(dir.path());
+    cfg.steps_dir = steps_dir;
+    fs::create_dir_all(&cfg.static_dir).unwrap();
+    fs::write(cfg.static_dir.join("index.html"), "<!doctype html>index").unwrap();
+    let cfg = Arc::new(cfg);
+    let db = db::open(&dir.path().join("t.sqlite")).await.unwrap();
+    let exec = exec::launch(db.clone(), cfg.clone(), tools())
+        .await
+        .unwrap();
+    let state = AppState {
+        db,
+        exec,
+        config: cfg,
+    };
+    let app = App {
+        router: router(state.clone()),
+        dir,
+        state,
+    };
+
+    let ml = app.domain("ml").await;
+    let coll = app.collection(ml, "auto").await;
+    let feed = format!("/api/collections/{coll}/feed");
+    let sync = format!("{feed}/sync");
+
+    // 404 for missing collection, 400 when no feed is bound.
+    assert_eq!(
+        app.post("/api/collections/999/feed/sync", json!({}))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        (
+            app.post(&sync, json!({})).await.0,
+            code(&app.post(&sync, json!({})).await.1)
+        ),
+        (StatusCode::BAD_REQUEST, "invalid_request")
+    );
+
+    // Bind feed with auto=false first, then toggle auto=true leaving baseline NULL.
+    let url = "https://www.youtube.com/@demo/videos";
+    let (status, bound) = app.call("PUT", &feed, Some(json!({"url": url}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bound["feed"]["auto"], false);
+    assert_eq!(bound["feed"]["translate"], "auto");
+
+    let (status, toggled) = app
+        .call(
+            "PUT",
+            &feed,
+            Some(json!({"url": url, "auto": true, "translate": "off"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(toggled["feed"]["auto"], true);
+    assert_eq!(toggled["feed"]["translate"], "off");
+    assert_eq!(
+        db::get_feed_baseline(&app.state.db, coll).await.unwrap(),
+        None
+    );
+
+    // First sync seeds baseline without enqueuing historical videos.
+    let (status, res) = app.post(&sync, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["baseline_seeded"], true);
+    assert_eq!(res["created"], json!([]));
+    assert!(res["collection"]["feed"]["last_checked"].is_string());
+    assert_eq!(res["collection"]["feed"]["last_error"], Value::Null);
+    assert_eq!(
+        db::get_feed_baseline(&app.state.db, coll).await.unwrap(),
+        Some(vec!["oldvideo001".to_owned(), "oldvideo002".to_owned()])
+    );
+
+    // Cooldown returns 409.
+    let (status, body) = app.post(&sync, json!({})).await;
+    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "conflict"));
+
+    // Next sync sees 7 new items: takes 5 newest, creates them oldest-first with translate=off.
+    fs::write(&state_file, "seven_new").unwrap();
+    after_interval().await;
+    let (status, res) = app.post(&sync, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["baseline_seeded"], false);
+    let created_ids: Vec<&str> = res["created"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["source_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        created_ids,
+        [
+            "newvideo005",
+            "newvideo004",
+            "newvideo003",
+            "newvideo002",
+            "newvideo001"
+        ]
+    );
+    let first_job_id = res["created"][0]["job"]["id"].as_i64().unwrap();
+    let (_, detail) = app.get(&format!("/api/jobs/{first_job_id}")).await;
+    assert_eq!(detail["job"]["translate"], "off");
+
+    // Subsequent sync picks up the remaining 2 older unseen items (oldest-first).
+    after_interval().await;
+    let (status, res) = app.post(&sync, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let created_ids: Vec<&str> = res["created"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["source_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(created_ids, ["newvideo007", "newvideo006"]);
+
+    // Binding the same URL preserves baseline/checked/error; different URL resets them.
+    let checked_before = res["collection"]["feed"]["last_checked"].clone();
+    let (status, same) = app
+        .call(
+            "PUT",
+            &feed,
+            Some(json!({"url": "https://m.youtube.com/@demo"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(same["feed"]["last_checked"], checked_before);
+    assert!(
+        db::get_feed_baseline(&app.state.db, coll)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let (status, changed) = app
+        .call(
+            "PUT",
+            &feed,
+            Some(json!({"url": "https://www.youtube.com/@failing"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(changed["feed"]["last_checked"], Value::Null);
+    assert_eq!(changed["feed"]["last_error"], Value::Null);
+    assert_eq!(
+        db::get_feed_baseline(&app.state.db, coll).await.unwrap(),
+        None
+    );
+
+    // Failed sync records last_checked and last_error.
+    after_interval().await;
+    let (status, body) = app.post(&sync, json!({})).await;
+    assert_eq!((status, code(&body)), (StatusCode::BAD_GATEWAY, "upstream"));
+    let stored = db::get_collection(&app.state.db, coll)
+        .await
+        .unwrap()
+        .unwrap();
+    let feed_state = stored.feed.unwrap();
+    assert!(feed_state.last_checked.is_some());
+    assert_eq!(
+        feed_state.last_error.as_deref(),
+        Some("sync upstream error")
+    );
+
+    // list_feed seeds baseline when feed_auto is true and feed_baseline is NULL.
+    let coll2 = app.collection(ml, "auto2").await;
+    let feed2 = format!("/api/collections/{coll2}/feed");
+    fs::write(&state_file, "initial").unwrap();
+    assert_eq!(
+        app.call("PUT", &feed2, Some(json!({"url": url, "auto": true})))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    after_interval().await;
+    assert_eq!(app.get(&feed2).await.0, StatusCode::OK);
+    assert_eq!(
+        db::get_feed_baseline(&app.state.db, coll2).await.unwrap(),
+        Some(vec!["oldvideo001".to_owned(), "oldvideo002".to_owned()])
+    );
+
+    // Unbinding clears url, auto, translate, checked, error, and baseline.
+    let (status, unbound) = app.call("PUT", &feed, Some(json!({"url": null}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(unbound["feed"], Value::Null);
+    let raw: (
+        Option<String>,
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT feed_url, feed_auto, feed_translate, feed_checked, feed_error, feed_baseline \
+             FROM collections WHERE id = ?",
+    )
+    .bind(coll)
+    .fetch_one(&app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(raw, (None, 0, "auto".to_owned(), None, None, None));
+}
+
+#[tokio::test]
+async fn get_job_aggregates_ai_usage_per_step_and_estimates_cost() {
+    let app = app().await;
+    let ml = app.domain("ml").await;
+    let (status, job) = app
+        .post("/api/jobs", json!({"url": "2401.12345", "domain_id": ml}))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = job["id"].as_i64().unwrap();
+    let ai_dir = app.job_dir(id).join("ai");
+    fs::create_dir_all(&ai_dir).unwrap();
+    fs::write(
+        ai_dir.join("note-a1-1.call.json"),
+        json!({
+            "tool": "codex",
+            "model": "gpt-6.3-astra",
+            "outcome": "ok",
+            "duration_ms": 1000,
+            "usage": {
+                "input_tokens": 100000,
+                "cache_read_tokens": 20000,
+                "cache_write_tokens": 0,
+                "output_tokens": 10000,
+                "thinking_tokens": 0,
+                "total_tokens": 110000
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        ai_dir.join("translate-a1-1.call.json"),
+        json!({
+            "tool": "agy",
+            "model": "gemini-helium-high",
+            "outcome": "ok",
+            "duration_ms": 500,
+            "usage": {
+                "input_tokens": 50000,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 5000,
+                "thinking_tokens": 0,
+                "total_tokens": 55000
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (status, detail) = app.get(&format!("/api/jobs/{id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    let steps = detail["steps"].as_array().unwrap();
+    let note_step = steps.iter().find(|s| s["name"] == "note").unwrap();
+    let tr_step = steps.iter().find(|s| s["name"] == "translate").unwrap();
+    assert_eq!(note_step["ai_usage"]["total_tokens"], 110000);
+    assert_eq!(tr_step["ai_usage"]["total_tokens"], 55000);
+    let note_cost = note_step["ai_usage"]["estimated_cost_usd"]
+        .as_f64()
+        .unwrap();
+    let want_note = (80000.0 * 2.50 + 20000.0 * 0.25 + 10000.0 * 15.00) / 1_000_000.0;
+    assert!((note_cost - want_note).abs() < 1e-9);
+    let tr_cost = tr_step["ai_usage"]["estimated_cost_usd"].as_f64().unwrap();
+    let want_tr = (50000.0 * 0.50 + 5000.0 * 3.00) / 1_000_000.0;
+    assert!((tr_cost - want_tr).abs() < 1e-9);
+    let total_cost = detail["ai_usage"]["estimated_cost_usd"].as_f64().unwrap();
+    assert!((total_cost - (want_note + want_tr)).abs() < 1e-9);
+    // Non-AI steps omit ai_usage.
+    assert!(steps[0].get("ai_usage").is_none());
 }
 
 /// The fake feed.py accepts only the contract's normal forms, so this catches a parser that

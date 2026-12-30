@@ -257,7 +257,7 @@ async fn complete_media(
     let usage = run
         .as_ref()
         .ok()
-        .and_then(|r| usage::parse_stdout(tool, &r.stdout));
+        .and_then(|r| usage::parse_stdout(tool, &r.stdout, Some(model)));
     if let Some(log) = log {
         log.finish(run.as_ref().ok(), &result, usage.as_ref());
     }
@@ -320,9 +320,14 @@ fn agy_message(
     Ok((format!("{event}\n"), logged))
 }
 
+/// Hard-links (or copies, or symlinks outside `temp_dir`) `src` to `dst`. `agy --sandbox`
+/// mounts a private `/tmp` inside bwrap, so a symlink targeting `temp_dir` would dangle there.
 fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
     let abs = std::path::absolute(src)?;
-    if symlink(&abs, dst).is_ok() {
+    if fs::hard_link(&abs, dst).is_ok() {
+        return Ok(());
+    }
+    if !abs.starts_with(std::env::temp_dir()) && symlink(&abs, dst).is_ok() {
         return Ok(());
     }
     fs::copy(&abs, dst)?;
