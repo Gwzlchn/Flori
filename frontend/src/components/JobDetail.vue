@@ -159,14 +159,11 @@ onBeforeUnmount(() => {
       <div class="grow">
         <h1>{{ job.title || job.source_id }}</h1>
         <p class="meta head-meta">
-          <span class="pill" :class="`state-${job.status}`">{{ jobStatusText[job.status] }}</span>
-          <span>
-            #{{ job.id }} · {{ platformText[job.platform] }} · {{ place }} · {{ shortTime(job.created) }}
-            <template v-if="detail.ai"> · {{ detail.ai.tool }}</template>
-            · {{ job.translate === "auto" ? "自动翻译" : "不翻译" }}
-            <template v-if="total > 0"> · 用时 {{ duration(total) }}</template>
-            · <a :href="job.url" target="_blank" rel="noopener">原始链接</a>
-          </span>
+          <span class="pill" :class="`state-${job.status}`">{{ jobStatusText[job.status] }}</span>#{{ job.id }} · {{ platformText[job.platform] }} · {{ place }} · {{ shortTime(job.created) }}
+          <template v-if="detail.ai"> · {{ detail.ai.tool }}</template>
+          · {{ job.translate === "auto" ? "自动翻译" : "不翻译" }}
+          <template v-if="total > 0"> · 用时 {{ duration(total) }}</template>
+          · <a :href="job.url" target="_blank" rel="noopener">原始链接</a>
         </p>
         <p v-if="failedStep" class="error">{{ failedAt(failedStep.name) }} · <a :href="`/jobs/${job.id}/meta`">查看步骤日志</a></p>
       </div>
@@ -184,13 +181,13 @@ onBeforeUnmount(() => {
     <nav class="tabs">
       <a v-for="item in tabs" :key="item.name" :href="item.href" :aria-current="active === item.name ? 'page' : undefined">{{ item.label }}</a>
     </nav>
-    <!-- v-show keeps the playback position when 元信息 is opened and closed; hiding pauses it. -->
-    <video
-      v-if="video" v-show="showVideo" ref="player" class="card video" controls preload="metadata"
-      :src="fileUrl(detail.preview_base, video.path)"
-    />
     <JobMeta v-if="active === META_TAB" :detail :log :now :domain="domainName" :collection="collectionName" :spent="total" />
-    <section v-else class="card doc-card">
+    <!-- v-show keeps the player mounted so its playback position survives switching to 元信息; hiding pauses it. -->
+    <section v-show="active !== META_TAB" class="card doc-card">
+      <video
+        v-if="video" v-show="showVideo" ref="player" class="video" controls preload="metadata"
+        :src="fileUrl(detail.preview_base, video.path)"
+      />
       <p v-if="!current" class="empty">笔记生成后在这里预览。<a :href="`/jobs/${job.id}/meta`">查看处理步骤</a></p>
       <p v-else-if="!texts.has(current.path)" class="empty">加载中…</p>
       <p v-else-if="texts.get(current.path) === null" class="error">文件加载失败。</p>
