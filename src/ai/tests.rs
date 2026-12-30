@@ -186,6 +186,37 @@ fn test_path_reaches_only_the_fakes() {
             assert!(!Path::new(dir).join(tool).exists(), "{dir}/{tool}");
         }
     }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if root.join(".git").exists()
+        && let Ok(out) = std::process::Command::new("git")
+            .args([
+                "-C",
+                &root.to_string_lossy(),
+                "ls-files",
+                "-s",
+                "tests/fake/agy",
+                "tests/fake/claude",
+                "tests/fake/codex",
+                "tests/fake/ffmpeg",
+                "tests/fake/step",
+            ])
+            .output()
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(
+            lines.len(),
+            5,
+            "expected 5 tracked fake binaries:\n{stdout}"
+        );
+        for line in lines {
+            assert!(
+                line.starts_with("100755 "),
+                "fake binary must be tracked executable (100755): {line}"
+            );
+        }
+    }
 }
 
 async fn ask(tool: AiTool, prompt: &str) -> (Fixture, Result<String, StepFailure>) {

@@ -167,6 +167,9 @@ details[open] > .fold { margin-bottom: 10px; }
 .markdown p, .markdown ul, .markdown ol { margin: 10px 0; }
 .markdown img { max-width: 100%; height: auto; border-radius: 4px; }
 .markdown blockquote { margin: 12px 0; padding: 6px 12px; border-left: 3px solid #a8cef0; color: #4a4843; background: var(--surface-soft); }
+.markdown blockquote.algo { padding: 8px 12px; border: 1px solid var(--line); border-left: 3px solid #a8cef0; border-radius: 6px; }
+.markdown blockquote.algo > p:first-child:not(.algo-lines) { margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+.markdown p.algo-lines { overflow-x: auto; font-size: 13.5px; line-height: 1.85; white-space: nowrap; }
 .markdown strong { color: var(--ink); }
 .markdown code { padding: 2px 4px; border-radius: 4px; background: var(--line-soft); font-family: var(--mono); font-size: .88em; }
 .markdown pre { padding: 10px; overflow-x: auto; border-radius: 5px; background: var(--line-soft); }

@@ -99,6 +99,28 @@ function stampSeconds(clock: string): number {
   return clock.split(":").reduce((total, part) => total * 60 + Number(part), 0);
 }
 
+md.core.ruler.push("algorithms", (state) => {
+  const quotes: number[] = [];
+  state.tokens.forEach((block, index) => {
+    if (block.type === "blockquote_open") {
+      quotes.push(index);
+      return;
+    }
+    if (block.type === "blockquote_close") {
+      quotes.pop();
+      return;
+    }
+    if (block.type !== "inline" || !block.children || quotes.length === 0) return;
+    const hasBreak = block.children.some((child) => child.type === "hardbreak");
+    const hasIndent = block.children.some((child) => child.type === "text" && child.content.includes("\u2003"));
+    if (!hasBreak || !hasIndent) return;
+    const para = state.tokens[index - 1];
+    if (para?.type === "paragraph_open") para.attrSet("class", "algo-lines");
+    const outer = quotes[quotes.length - 1];
+    if (outer !== undefined) state.tokens[outer]?.attrSet("class", "algo");
+  });
+});
+
 md.core.ruler.push("timestamps", (state) => {
   if (!props.seekable) return;
   const stamp = (label: string, clock: string) => {
