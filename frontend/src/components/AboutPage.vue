@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 
-import { api, bytes, failure, type Schemas } from "../client";
+import { api, bytes, duration, failure, shortTime, stepLabel, tokens, type Schemas } from "../client";
 
 // The three levels follow the vault layout of contract 2. The not-doing list carries only the
 // item names of docs/scope.md; the reasons and the conditions to reconsider live there alone.
@@ -45,7 +45,8 @@ const cards = computed((): { heading: string; rows: Row[] }[] => {
     { heading: "版本与 AI", rows: [
       { label: "版本", text: `v${system.version}` },
       { label: "构建提交", text: system.commit },
-      { label: "默认笔记引擎", text: system.ai.tool },
+      { label: "默认笔记引擎", text: `${system.ai.tool} · ${system.ai.model_note}` },
+      { label: "默认翻译引擎", text: `${system.translate_tool} · ${system.translate_model}` },
       { label: "默认转写引擎", text: `${system.transcribe_tool} · ${system.video_model}` },
       ...system.ai_tools.flatMap((t) => [
         { label: `${t.tool} CLI`, text: t.cli_version },
@@ -137,6 +138,111 @@ onMounted(async () => {
           </table>
           <p class="meta">每周至少投递 {{ info.weekly_goal }} 次算达标,按创建的任务计,不论结果。</p>
         </div>
+      </div>
+    </section>
+    <section v-if="info" class="card stack">
+      <h2>AI 用量统计</h2>
+      <div class="scroll">
+        <table class="grid">
+          <thead>
+            <tr>
+              <th>范围</th>
+              <th>调用次数</th>
+              <th>成功 / 失败</th>
+              <th>总耗时</th>
+              <th>输入 Token</th>
+              <th>缓存读取</th>
+              <th>输出 Token</th>
+              <th>思考 Token</th>
+              <th>总 Token</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="[label, bucket] in ([['今日', info.ai_usage.today], ['近 7 天', info.ai_usage.last_7d], ['累计', info.ai_usage.total]] as const)" :key="label">
+              <th scope="row">{{ label }}</th>
+              <td>{{ bucket.calls }}</td>
+              <td>{{ bucket.ok_calls }} / {{ bucket.failed_calls }}</td>
+              <td>{{ duration(Math.round(bucket.duration_ms / 1000)) }}</td>
+              <td>{{ tokens(bucket.usage.input_tokens) }}</td>
+              <td>{{ tokens(bucket.usage.cache_read_tokens) }}</td>
+              <td>{{ tokens(bucket.usage.output_tokens) }}</td>
+              <td>{{ tokens(bucket.usage.thinking_tokens) }}</td>
+              <td><b>{{ tokens(bucket.usage.total_tokens) }}</b></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <h3>按模型分布</h3>
+      <p v-if="!info.ai_usage.by_model.length" class="empty">暂无 AI 调用记录。</p>
+      <div v-else class="scroll">
+        <table class="grid">
+          <thead>
+            <tr>
+              <th>引擎</th>
+              <th>模型</th>
+              <th>调用</th>
+              <th>成功 / 失败</th>
+              <th>耗时</th>
+              <th>输入</th>
+              <th>缓存读</th>
+              <th>输出</th>
+              <th>思考</th>
+              <th>总 Token</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in info.ai_usage.by_model" :key="`${row.tool}:${row.model}`">
+              <td>{{ row.tool }}</td>
+              <td><code>{{ row.model }}</code></td>
+              <td>{{ row.calls }}</td>
+              <td>{{ row.ok_calls }} / {{ row.failed_calls }}</td>
+              <td>{{ duration(Math.round(row.duration_ms / 1000)) }}</td>
+              <td>{{ tokens(row.usage.input_tokens) }}</td>
+              <td>{{ tokens(row.usage.cache_read_tokens) }}</td>
+              <td>{{ tokens(row.usage.output_tokens) }}</td>
+              <td>{{ tokens(row.usage.thinking_tokens) }}</td>
+              <td><b>{{ tokens(row.usage.total_tokens) }}</b></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section v-if="info" class="card stack">
+      <h2>最近 AI 调用日志</h2>
+      <p v-if="!info.ai_usage.recent_calls.length" class="empty">暂无 AI 调用记录。</p>
+      <div v-else class="scroll">
+        <table class="grid">
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>任务</th>
+              <th>步骤</th>
+              <th>引擎 / 模型</th>
+              <th>耗时</th>
+              <th>输入 / 输出 / 总 Token</th>
+              <th>状态</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="call in info.ai_usage.recent_calls" :key="`${call.job_id}:${call.name}`">
+              <td>{{ call.started ? shortTime(call.started) : "-" }}</td>
+              <td><a :href="`/jobs/${call.job_id}/meta`">#{{ call.job_id }} {{ call.job_title ? call.job_title.slice(0, 18) : "" }}</a></td>
+              <td>{{ call.step === "video-transcribe" || call.step === "note" || call.step === "translate" ? stepLabel(call.step) : call.step }}</td>
+              <td><code>{{ call.tool }}/{{ call.model }}</code></td>
+              <td>{{ call.duration_ms == null ? "-" : duration(Math.round(call.duration_ms / 1000)) }}</td>
+              <td>
+                <template v-if="call.usage">{{ tokens(call.usage.input_tokens) }} / {{ tokens(call.usage.output_tokens) }} / <b>{{ tokens(call.usage.total_tokens) }}</b></template>
+                <template v-else>-</template>
+              </td>
+              <td>
+                <span class="pill" :class="call.outcome === 'ok' ? 'state-succeeded' : call.outcome === 'failed' ? 'state-failed' : ''">
+                  {{ call.outcome === "ok" ? "成功" : call.outcome === "failed" ? "失败" : call.outcome ?? "未知" }}
+                </span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
       </div>
     </section>
   </div>

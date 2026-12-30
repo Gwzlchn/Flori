@@ -1229,6 +1229,8 @@ async fn system_reports_the_instance_without_its_secrets() {
             "tool": "claude", "model_note": "model-note", "model_translate": "model-translate",
             "model_transcribe": "claude-video", "cli_version": "1.0",
         },
+        "translate_tool": "claude",
+        "translate_model": "model-translate",
         "transcribe_tool": "agy",
         "video_model": "agy-video",
         "bili_login": false,
@@ -1268,6 +1270,7 @@ async fn system_reports_the_instance_without_its_secrets() {
         [
             "ai",
             "ai_tools",
+            "ai_usage",
             "bili_login",
             "collections",
             "commit",
@@ -1278,6 +1281,8 @@ async fn system_reports_the_instance_without_its_secrets() {
             "notes",
             "proxy",
             "transcribe_tool",
+            "translate_model",
+            "translate_tool",
             "vault_name",
             "version",
             "video_model",
@@ -1337,7 +1342,7 @@ async fn submit_job_accepts_per_job_ai_tool() {
     let (status, body) = app
         .post(
             "/api/jobs",
-            json!({"url": "2401.12345", "domain_id": ml, "ai_tool": "agy"}),
+            json!({"url": "2401.12345", "domain_id": ml, "ai_tool": "agy", "translate_tool": "codex"}),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
@@ -1346,6 +1351,9 @@ async fn submit_job_accepts_per_job_ai_tool() {
     assert_eq!(detail["ai"]["tool"], "agy");
     assert_eq!(detail["ai"]["model_note"], "agy-note");
     assert_eq!(detail["ai"]["cli_version"], "1.6.6");
+    assert_eq!(detail["ai"]["translate_tool"], "codex");
+    assert_eq!(detail["ai"]["model_translate"], "codex-translate");
+    assert_eq!(detail["ai"]["translate_cli_version"], "0.177.4");
     assert!(detail["ai"].get("transcribe_tool").is_none());
 
     let (status, vbody) = app
@@ -1355,6 +1363,7 @@ async fn submit_job_accepts_per_job_ai_tool() {
                 "url": "https://youtu.be/dQw4w9WgXcQ",
                 "domain_id": ml,
                 "ai_tool": "codex",
+                "translate_tool": "agy",
                 "transcribe_tool": "agy",
             }),
         )
@@ -1365,6 +1374,9 @@ async fn submit_job_accepts_per_job_ai_tool() {
     assert_eq!(vdetail["ai"]["tool"], "codex");
     assert_eq!(vdetail["ai"]["model_note"], "codex-note");
     assert_eq!(vdetail["ai"]["cli_version"], "0.177.4");
+    assert_eq!(vdetail["ai"]["translate_tool"], "agy");
+    assert_eq!(vdetail["ai"]["model_translate"], "agy-translate");
+    assert_eq!(vdetail["ai"]["translate_cli_version"], "1.6.6");
     assert_eq!(vdetail["ai"]["transcribe_tool"], "agy");
     assert_eq!(vdetail["ai"]["model_transcribe"], "agy-video");
     assert_eq!(vdetail["ai"]["transcribe_cli_version"], "1.6.6");

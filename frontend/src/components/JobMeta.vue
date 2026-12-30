@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 
-import { bytes, duration, fileLabel, fileUrl, jobStatusText, platformText, shortTime, type Schemas } from "../client";
+import { bytes, duration, fileLabel, fileUrl, jobStatusText, platformText, shortTime, tokens, type Schemas } from "../client";
 
 const props = defineProps<{
   detail: Schemas["JobDetail"]; domain: string | undefined; collection: string | undefined; spent: number;
@@ -109,15 +109,27 @@ const content = computed((): Row[] => {
 });
 
 const processing = computed((): Row[] => {
-  const { job, ai, steps } = props.detail;
+  const { job, ai, ai_usage: usage, steps } = props.detail;
   const calls = steps.reduce((sum, step) => sum + step.ai_calls.length, 0);
-  const models = ai && [
-    ai.tool, `笔记 ${ai.model_note}`, job.translate === "auto" ? `翻译 ${ai.model_translate}` : undefined,
+  const models = ai && [ai.tool, `模型 ${ai.model_note}`, `CLI ${ai.cli_version}`].join(" · ");
+  const translation = ai && job.translate === "auto" && [
+    ai.translate_tool ?? ai.tool,
+    `模型 ${ai.model_translate}`,
+    ai.translate_cli_version ? `CLI ${ai.translate_cli_version}` : undefined,
   ].filter(Boolean).join(" · ");
   const transcribe = ai?.transcribe_tool && [
     ai.transcribe_tool,
     ai.model_transcribe ? `模型 ${ai.model_transcribe}` : undefined,
     ai.transcribe_cli_version ? `CLI ${ai.transcribe_cli_version}` : undefined,
+  ].filter(Boolean).join(" · ");
+  const usageText = usage && [
+    `总 ${tokens(usage.total_tokens)}`,
+    `输入 ${tokens(usage.input_tokens)}`,
+    usage.cache_read_tokens > 0 ? `缓存读 ${tokens(usage.cache_read_tokens)}` : undefined,
+    usage.cache_write_tokens > 0 ? `缓存写 ${tokens(usage.cache_write_tokens)}` : undefined,
+    `输出 ${tokens(usage.output_tokens)}`,
+    usage.thinking_tokens > 0 ? `思考 ${tokens(usage.thinking_tokens)}` : undefined,
+    usage.cost_usd != null ? `费用 $${usage.cost_usd.toFixed(4)}` : undefined,
   ].filter(Boolean).join(" · ");
   return rows([
     ["任务序号", `#${job.id}`],
@@ -130,9 +142,10 @@ const processing = computed((): Row[] => {
     ["更新于", shortTime(job.updated)],
     ["各步共用时", props.spent > 0 ? duration(props.spent) : undefined],
     ["笔记引擎与模型", models || undefined],
+    ["翻译引擎与模型", translation || undefined],
     ["转写引擎与模型", transcribe || undefined],
-    ["CLI 版本", ai?.cli_version],
     ["AI 调用次数", calls > 0 ? `${calls} 次` : undefined],
+    ["AI Token 用量", usageText || undefined],
     ["vault 路径", props.detail.vault_path ?? undefined],
     ["Obsidian 链接", props.detail.obsidian_uri ?? undefined, { href: props.detail.obsidian_uri ?? "" }],
   ]);

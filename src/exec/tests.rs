@@ -23,6 +23,7 @@ pub(crate) fn config(root: &Path) -> Config {
         public_url: "http://nas.lan:8780".into(),
         vault_name: "flori".into(),
         ai_tool: AiTool::Claude,
+        translate_tool: AiTool::Claude,
         transcribe_tool: AiTool::Agy,
         ai_models: BTreeMap::from([
             (
@@ -138,10 +139,11 @@ impl World {
         let created = db::create_jobs(
             &self.db,
             &self.config,
-            self.config.ai_tool,
-            "1.0",
-            self.config.transcribe_tool,
-            "1.6.6",
+            db::JobAi {
+                note: (self.config.ai_tool, "1.0"),
+                translate: (self.config.translate_tool, "1.0"),
+                transcribe: (self.config.transcribe_tool, "1.6.6"),
+            },
             self.domain_id,
             None,
             translate,
@@ -663,8 +665,10 @@ async fn ai_credentials_reach_only_ai_steps() {
     codex.claude_oauth_token = Some("fake-token".into());
     codex.codex_home = Some(dir.path().join("codex"));
     codex.ai_tool = AiTool::Codex;
+    codex.translate_tool = AiTool::Codex;
     let claude = Config {
         ai_tool: AiTool::Claude,
+        translate_tool: AiTool::Claude,
         ..codex.clone()
     };
     let domain = db::create_domain(&db, "ml").await.unwrap().unwrap().id;
@@ -675,10 +679,11 @@ async fn ai_credentials_reach_only_ai_steps() {
         let created = db::create_jobs(
             &db,
             config,
-            config.ai_tool,
-            "1.0",
-            config.transcribe_tool,
-            "1.6.6",
+            db::JobAi {
+                note: (config.ai_tool, "1.0"),
+                translate: (config.translate_tool, "1.0"),
+                transcribe: (config.transcribe_tool, "1.6.6"),
+            },
             domain,
             None,
             TranslateMode::Auto,

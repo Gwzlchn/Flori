@@ -8,6 +8,7 @@ const props = defineProps<{
   domains: Schemas["Domain"][];
   collections: Schemas["Collection"][];
   defaultTool?: Schemas["AiTool"] | undefined;
+  defaultTranslateTool?: Schemas["AiTool"] | undefined;
   defaultTranscribeTool?: Schemas["AiTool"] | undefined;
 }>();
 const emit = defineEmits<{ changed: [] }>();
@@ -20,6 +21,7 @@ const list = ref<Schemas["FeedList"]>();
 const picked = ref(new Set<string>());
 const translate = ref<Schemas["TranslateMode"]>("auto");
 const aiTool = ref<Schemas["AiTool"] | "">("");
+const translateTool = ref<Schemas["AiTool"] | "">("");
 const transcribeTool = ref<Schemas["AiTool"] | "">("");
 const busy = ref(false);
 const cooling = ref(false);
@@ -29,6 +31,7 @@ let cooldown: number | undefined;
 
 const open = computed(() => list.value?.items.filter((item) => !item.job) ?? []);
 const defaultLabel = computed(() => (props.defaultTool ? `笔记: 默认(${aiToolText[props.defaultTool]})` : "笔记: 默认"));
+const defaultTranslateLabel = computed(() => (props.defaultTranslateTool ? `翻译: 默认(${aiToolText[props.defaultTranslateTool]})` : "翻译: 默认"));
 const defaultTranscribeLabel = computed(() => (props.defaultTranscribeTool ? `转写: 默认(${aiToolText[props.defaultTranscribeTool]})` : "转写: 默认"));
 
 watch(() => collection.value?.feed?.url, (url) => { feedUrl.value = url ?? ""; });
@@ -93,6 +96,7 @@ async function submit(): Promise<void> {
     items,
     translate: translate.value,
     ...(aiTool.value ? { ai_tool: aiTool.value } : {}),
+    ...(translate.value !== "off" && translateTool.value ? { translate_tool: translateTool.value } : {}),
     ...(transcribeTool.value ? { transcribe_tool: transcribeTool.value } : {}),
   };
   const { data, error, response } = await api.POST("/api/collections/{id}/feed/jobs", {
@@ -167,6 +171,10 @@ async function submit(): Promise<void> {
           <select v-model="aiTool" aria-label="笔记引擎">
             <option value="">{{ defaultLabel }}</option>
             <option v-for="tool in aiToolList" :key="tool" :value="tool">笔记: {{ aiToolText[tool] }}</option>
+          </select>
+          <select v-model="translateTool" aria-label="翻译引擎" :disabled="translate === 'off'">
+            <option value="">{{ defaultTranslateLabel }}</option>
+            <option v-for="tool in aiToolList" :key="tool" :value="tool">翻译: {{ aiToolText[tool] }}</option>
           </select>
           <select v-model="transcribeTool" aria-label="转写引擎">
             <option value="">{{ defaultTranscribeLabel }}</option>

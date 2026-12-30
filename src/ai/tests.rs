@@ -147,6 +147,8 @@ pub(crate) fn job_spec(pipeline: Pipeline, tool: AiTool) -> JobSpec {
             model_translate: "model-translate".into(),
             model_transcribe: (pipeline == Pipeline::Video).then(|| "model-transcribe".into()),
             cli_version: "test".into(),
+            translate_tool: Some(tool),
+            translate_cli_version: Some("test".into()),
             transcribe_tool: (pipeline == Pipeline::Video).then_some(tool),
             transcribe_cli_version: (pipeline == Pipeline::Video).then(|| "test".into()),
         },

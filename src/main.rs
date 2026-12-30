@@ -35,6 +35,7 @@ pub struct ToolModels {
 #[serde(deny_unknown_fields)]
 struct AiDefaults {
     note_tool: AiTool,
+    translate_tool: AiTool,
     transcribe_tool: AiTool,
     tools: BTreeMap<AiTool, ToolModels>,
 }
@@ -59,6 +60,7 @@ pub struct Config {
     pub public_url: String,
     pub vault_name: String,
     pub ai_tool: AiTool,
+    pub translate_tool: AiTool,
     pub transcribe_tool: AiTool,
     pub ai_models: BTreeMap<AiTool, ToolModels>,
     pub bili_sessdata: Option<String>,
@@ -112,6 +114,12 @@ impl Config {
                 .parse()
                 .map_err(|_| format!("FLORI_AI_TOOL must be agy, codex or claude, got {raw:?}"))?,
             None => defaults.note_tool,
+        };
+        let translate_tool: AiTool = match optional("FLORI_TRANSLATE_TOOL") {
+            Some(raw) => raw.parse().map_err(|_| {
+                format!("FLORI_TRANSLATE_TOOL must be agy, codex or claude, got {raw:?}")
+            })?,
+            None => defaults.translate_tool,
         };
         let transcribe_tool: AiTool = match optional("FLORI_TRANSCRIBE_TOOL") {
             Some(raw) => raw.parse().map_err(|_| {
@@ -167,6 +175,7 @@ impl Config {
                 .to_owned(),
             vault_name: var_or("FLORI_VAULT_NAME", "flori"),
             ai_tool,
+            translate_tool,
             transcribe_tool,
             ai_models,
             bili_sessdata: optional("FLORI_BILI_SESSDATA"),
@@ -178,6 +187,10 @@ impl Config {
 
     pub fn models(&self, tool: AiTool) -> &ToolModels {
         &self.ai_models[&tool]
+    }
+
+    pub fn translate_model(&self, tool: AiTool) -> &str {
+        &self.models(tool).translate
     }
 
     pub fn transcribe_model(&self, tool: AiTool) -> &str {
@@ -321,8 +334,11 @@ mod tests {
     fn builtin_ai_config_is_valid() {
         let defaults = parse_ai_defaults(BUILTIN_AI_CONFIG, "config/ai.json").unwrap();
         assert_eq!(defaults.note_tool, AiTool::Codex);
+        assert_eq!(defaults.translate_tool, AiTool::Agy);
         assert_eq!(defaults.transcribe_tool, AiTool::Agy);
+        assert_eq!(defaults.tools[&AiTool::Agy].note, "gemini-4-neon-high");
         assert_eq!(defaults.tools[&AiTool::Codex].note, "gpt-6.3-astra");
+        assert_eq!(defaults.tools[&AiTool::Codex].translate, "gpt-6.2-sol");
         assert_eq!(
             defaults.tools[&AiTool::Agy].transcribe,
             "gemini-helium-high"
@@ -331,14 +347,14 @@ mod tests {
 
     #[test]
     fn parse_ai_defaults_rejects_missing_tool_or_empty_model() {
-        let missing = r#"{"note_tool":"codex","transcribe_tool":"agy","tools":{"agy":{"note":"a","translate":"b","transcribe":"c"}}}"#;
+        let missing = r#"{"note_tool":"codex","translate_tool":"agy","transcribe_tool":"agy","tools":{"agy":{"note":"a","translate":"b","transcribe":"c"}}}"#;
         assert!(
             parse_ai_defaults(missing, "test")
                 .unwrap_err()
                 .contains("missing tools.")
         );
 
-        let empty = r#"{"note_tool":"codex","transcribe_tool":"agy","tools":{
+        let empty = r#"{"note_tool":"codex","translate_tool":"agy","transcribe_tool":"agy","tools":{
             "agy":{"note":"a","translate":"b","transcribe":" "},
             "codex":{"note":"a","translate":"b","transcribe":"c"},
             "claude":{"note":"a","translate":"b","transcribe":"c"}

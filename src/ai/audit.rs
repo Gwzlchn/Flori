@@ -4,6 +4,7 @@
 //! line. Secrets travel in the environment, which the record leaves out.
 
 use std::{
+    ffi::OsStr,
     fs,
     io::{self, Write},
     os::unix::process::ExitStatusExt,
@@ -13,7 +14,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use super::{Env, Image, Run};
+use super::{Env, Image, Run, usage::AiUsage};
 use crate::{
     db,
     pipeline::{self, AiTool, StepExit, StepFailure},
@@ -28,6 +29,7 @@ const MAX_CALLS: u32 = 10_000;
 pub(super) struct CallLog {
     dir: PathBuf,
     stem: String,
+    step: String,
     call: Value,
     started: Instant,
 }
@@ -64,6 +66,8 @@ impl CallLog {
         let cli_version = pipeline::read_job(&job_dir).ok().and_then(|job| {
             if job.ai.tool == tool {
                 Some(job.ai.cli_version)
+            } else if job.ai.translate_tool == Some(tool) {
+                job.ai.translate_cli_version
             } else if job.ai.transcribe_tool == Some(tool) {
                 job.ai.transcribe_cli_version
             } else {
@@ -91,6 +95,7 @@ impl CallLog {
             Ok(stem) => Some(CallLog {
                 dir,
                 stem,
+                step,
                 call,
                 started: Instant::now(),
             }),
@@ -103,8 +108,14 @@ impl CallLog {
 
     /// Completes the call info and keeps stdout verbatim, `.out.json` when it has lines and every
     /// one is JSON, as both CLIs print, and `.out.txt` otherwise, with the stderr tail beside it.
+    /// Also appends a JSONL usage line to `$DATA/ai-usage.jsonl` when running under `$DATA/jobs/<id>`.
     /// `run` is None when the CLI could not be started.
-    pub(super) fn finish(mut self, run: Option<&Run>, result: &Result<String, StepFailure>) {
+    pub(super) fn finish(
+        mut self,
+        run: Option<&Run>,
+        result: &Result<String, StepFailure>,
+        usage: Option<&AiUsage>,
+    ) {
         let status = run.and_then(|r| r.status);
         let error = result.as_ref().err();
         let fields = json!({
@@ -120,6 +131,7 @@ impl CallLog {
                 StepExit::Permanent => "permanent",
             }),
             "error": error.map(|e| e.message.as_str()),
+            "usage": usage,
         });
         if let (Some(call), Value::Object(fields)) = (self.call.as_object_mut(), fields) {
             call.extend(fields);
@@ -136,6 +148,52 @@ impl CallLog {
         if let Err(e) = written {
             eprintln!("ai log: cannot finish {}: {e}", self.stem);
         }
+        if let Err(e) = self.append_usage_log() {
+            eprintln!("ai usage log: cannot append {}: {e}", self.stem);
+        }
+    }
+
+    fn append_usage_log(&self) -> io::Result<()> {
+        let Some(job_dir) = self.dir.parent() else {
+            return Ok(());
+        };
+        let Some(jobs_dir) = job_dir.parent() else {
+            return Ok(());
+        };
+        if jobs_dir.file_name() != Some(OsStr::new("jobs")) {
+            return Ok(());
+        }
+        let Some(job_id) = job_dir
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|s| s.parse::<i64>().ok())
+        else {
+            return Ok(());
+        };
+        let Some(data_dir) = jobs_dir.parent() else {
+            return Ok(());
+        };
+        let record = json!({
+            "job_id": job_id,
+            "step": self.step,
+            "name": self.stem,
+            "tool": self.call.get("tool"),
+            "model": self.call.get("model"),
+            "cli_version": self.call.get("cli_version"),
+            "started": self.call.get("started"),
+            "finished": self.call.get("finished"),
+            "duration_ms": self.call.get("duration_ms"),
+            "outcome": self.call.get("outcome"),
+            "error_class": self.call.get("error_class"),
+            "usage": self.call.get("usage"),
+        });
+        let mut line = serde_json::to_string(&record).map_err(io::Error::other)?;
+        line.push('\n');
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(data_dir.join("ai-usage.jsonl"))?;
+        file.write_all(line.as_bytes())
     }
 
     /// Replaces `<stem>.<kind>` whole, so a reader never sees half of it.

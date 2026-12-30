@@ -132,3 +132,9 @@ export function bytes(size: number): string {
   }
   return `${value.toFixed(value >= 100 ? 0 : 1)} ${units[unit]}`;
 }
+
+export function tokens(count: number): string {
+  if (count < 1000) return `${count}`;
+  if (count < 1_000_000) return `${(count / 1000).toFixed(count >= 100_000 ? 0 : 1)}k`;
+  return `${(count / 1_000_000).toFixed(2)}M`;
+}

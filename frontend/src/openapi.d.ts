@@ -305,6 +305,8 @@ export interface components {
         AiCall: {
             /** Format: int32 */
             attempt: number;
+            /** Format: int64 */
+            duration_ms?: number | null;
             /**
              * @description Job-relative paths, in this order where present: `.prompt.md`, `.call.json`,
              *     `.out.json` or `.out.txt`, `.err.txt`.
@@ -315,8 +317,40 @@ export interface components {
              * @description Counts the attempt's calls from 1.
              */
             index: number;
+            model?: string | null;
             /** @description `<step>-a<attempt>-<k>`. */
             name: string;
+            outcome?: string | null;
+            started?: string | null;
+            tool?: null | components["schemas"]["AiTool"];
+            usage?: null | components["schemas"]["AiUsage"];
+        };
+        AiCallLogEntry: {
+            /** Format: int64 */
+            duration_ms?: number | null;
+            /** Format: int64 */
+            job_id: number;
+            job_title?: string | null;
+            model: string;
+            name: string;
+            outcome?: string | null;
+            started: string;
+            step: string;
+            tool: components["schemas"]["AiTool"];
+            usage?: null | components["schemas"]["AiUsage"];
+        };
+        AiModelUsage: {
+            /** Format: int32 */
+            calls: number;
+            /** Format: int64 */
+            duration_ms: number;
+            /** Format: int32 */
+            failed_calls: number;
+            model: string;
+            /** Format: int32 */
+            ok_calls: number;
+            tool: components["schemas"]["AiTool"];
+            usage: components["schemas"]["AiUsage"];
         };
         /** @description Also what `GET /api/jobs/{id}` reports as the job's AI settings (contract 3). */
         AiSpec: {
@@ -327,9 +361,58 @@ export interface components {
             tool: components["schemas"]["AiTool"];
             transcribe_cli_version?: string | null;
             transcribe_tool?: null | components["schemas"]["AiTool"];
+            translate_cli_version?: string | null;
+            translate_tool?: null | components["schemas"]["AiTool"];
         };
         /** @enum {string} */
         AiTool: "agy" | "codex" | "claude";
+        /** @description Normalized token accounting for one AI call or an aggregated bucket. */
+        AiUsage: {
+            /** Format: int64 */
+            cache_read_tokens: number;
+            /** Format: int64 */
+            cache_write_tokens: number;
+            /**
+             * Format: double
+             * @description Provider-reported list cost in USD when present (currently Claude CLI).
+             */
+            cost_usd?: number | null;
+            /**
+             * Format: int64
+             * @description Total input tokens (uncached + cache_read + cache_write).
+             */
+            input_tokens: number;
+            /**
+             * Format: int64
+             * @description Total output tokens (includes `thinking_tokens` when the provider reports them).
+             */
+            output_tokens: number;
+            /** Format: int64 */
+            thinking_tokens: number;
+            /**
+             * Format: int64
+             * @description `input_tokens + output_tokens`.
+             */
+            total_tokens: number;
+        };
+        AiUsageBucket: {
+            /** Format: int32 */
+            calls: number;
+            /** Format: int64 */
+            duration_ms: number;
+            /** Format: int32 */
+            failed_calls: number;
+            /** Format: int32 */
+            ok_calls: number;
+            usage: components["schemas"]["AiUsage"];
+        };
+        AiUsageSummary: {
+            by_model: components["schemas"]["AiModelUsage"][];
+            last_7d: components["schemas"]["AiUsageBucket"];
+            recent_calls: components["schemas"]["AiCallLogEntry"][];
+            today: components["schemas"]["AiUsageBucket"];
+            total: components["schemas"]["AiUsageBucket"];
+        };
         /** @description Every non-2xx JSON body. */
         ApiError: {
             code: components["schemas"]["ErrorCode"];
@@ -414,6 +497,7 @@ export interface components {
             items: components["schemas"]["FeedPick"][];
             transcribe_tool?: null | components["schemas"]["AiTool"];
             translate?: null | components["schemas"]["TranslateMode"];
+            translate_tool?: null | components["schemas"]["AiTool"];
         };
         FeedSubmitResult: {
             created: components["schemas"]["FeedPicked"][];
@@ -425,6 +509,7 @@ export interface components {
         };
         JobDetail: {
             ai?: null | components["schemas"]["AiSpec"];
+            ai_usage?: null | components["schemas"]["AiUsage"];
             /** @description Basename -> job-relative path, for rewriting `assets/<basename>` in previews. */
             assets: {
                 [key: string]: string;
@@ -594,6 +679,7 @@ export interface components {
             domain_id: number;
             transcribe_tool?: null | components["schemas"]["AiTool"];
             translate?: null | components["schemas"]["TranslateMode"];
+            translate_tool?: null | components["schemas"]["AiTool"];
             url: string;
         };
         /** @description The running instance, read-only. Secrets are reported only as configured or not. */
@@ -602,6 +688,8 @@ export interface components {
             ai: components["schemas"]["AiSpec"];
             /** @description All supported AI tools with their configured models and probed CLI versions. */
             ai_tools: components["schemas"]["AiSpec"][];
+            /** @description Aggregated AI call usage statistics and recent call logs. */
+            ai_usage: components["schemas"]["AiUsageSummary"];
             /** @description Whether a Bilibili SESSDATA is configured. Says nothing about it still being valid. */
             bili_login: boolean;
             /** Format: int32 */
@@ -626,6 +714,10 @@ export interface components {
             proxy: boolean;
             /** @description Default AI tool used by `video-transcribe`. */
             transcribe_tool: components["schemas"]["AiTool"];
+            /** @description Model used by the default `translate` tool. */
+            translate_model: string;
+            /** @description Default AI tool used by `translate`. */
+            translate_tool: components["schemas"]["AiTool"];
             vault_name: string;
             version: string;
             /** @description Model used by the default `video-transcribe` tool. */

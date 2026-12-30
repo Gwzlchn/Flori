@@ -4,6 +4,7 @@
 
 mod audit;
 mod note;
+pub(crate) mod usage;
 
 use std::{
     ffi::OsString,
@@ -253,11 +254,22 @@ async fn complete_media(
             AiTool::Agy => agy_result(*status, stdout, stderr),
         },
     };
+    let usage = run
+        .as_ref()
+        .ok()
+        .and_then(|r| usage::parse_stdout(tool, &r.stdout));
     if let Some(log) = log {
-        log.finish(run.as_ref().ok(), &result);
+        log.finish(run.as_ref().ok(), &result, usage.as_ref());
     }
     let outcome = if result.is_ok() { "ok" } else { "failed" };
-    eprintln!("{name} {outcome} after {}s", started.elapsed().as_secs());
+    match &usage {
+        Some(u) => eprintln!(
+            "{name} {outcome} after {}s ({})",
+            started.elapsed().as_secs(),
+            u.summary()
+        ),
+        None => eprintln!("{name} {outcome} after {}s", started.elapsed().as_secs()),
+    }
     result
 }
 

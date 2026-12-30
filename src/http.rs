@@ -752,20 +752,18 @@ pub async fn submit_feed(
         .ok_or_else(|| not_found("collection"))?;
     let translate = body.translate.unwrap_or(TranslateMode::Auto);
     let ai_tool = body.ai_tool.unwrap_or(s.config.ai_tool);
+    let translate_tool = body.translate_tool.unwrap_or(s.config.translate_tool);
     let transcribe_tool = body.transcribe_tool.unwrap_or(s.config.transcribe_tool);
-    let (domain_id, cli, transcribe_cli) = (
-        collection.domain_id,
-        s.exec.tools().cli_version(ai_tool),
-        s.exec.tools().cli_version(transcribe_tool),
-    );
+    let tools = s.exec.tools();
     let results = db::create_jobs(
         &s.db,
         &s.config,
-        ai_tool,
-        cli,
-        transcribe_tool,
-        transcribe_cli,
-        domain_id,
+        db::JobAi {
+            note: (ai_tool, tools.cli_version(ai_tool)),
+            translate: (translate_tool, tools.cli_version(translate_tool)),
+            transcribe: (transcribe_tool, tools.cli_version(transcribe_tool)),
+        },
+        collection.domain_id,
         Some(id),
         translate,
         &sources,
@@ -805,22 +803,19 @@ pub async fn submit_job(
         .ok_or_else(|| ApiError::new(ErrorCode::InvalidUrl, "not a supported link"))?;
     let translate = body.translate.unwrap_or(TranslateMode::Auto);
     let ai_tool = body.ai_tool.unwrap_or(s.config.ai_tool);
+    let translate_tool = body.translate_tool.unwrap_or(s.config.translate_tool);
     let transcribe_tool = body.transcribe_tool.unwrap_or(s.config.transcribe_tool);
-    let (domain, collection, cli, transcribe_cli) = (
-        body.domain_id,
-        body.collection_id,
-        s.exec.tools().cli_version(ai_tool),
-        s.exec.tools().cli_version(transcribe_tool),
-    );
+    let tools = s.exec.tools();
     let results = db::create_jobs(
         &s.db,
         &s.config,
-        ai_tool,
-        cli,
-        transcribe_tool,
-        transcribe_cli,
-        domain,
-        collection,
+        db::JobAi {
+            note: (ai_tool, tools.cli_version(ai_tool)),
+            translate: (translate_tool, tools.cli_version(translate_tool)),
+            transcribe: (transcribe_tool, tools.cli_version(transcribe_tool)),
+        },
+        body.domain_id,
+        body.collection_id,
         translate,
         &[source],
     )
@@ -860,9 +855,17 @@ pub async fn get_job(State(s): State<AppState>, Id(id): Id) -> Res<Json<JobDetai
     let dir = job_dir(&s.config.data_dir, id);
     let (mut files, mut assets, mut note_file) = (BTreeMap::new(), BTreeMap::new(), None);
     let mut calls = ai_calls(&dir);
+    let mut ai_usage = crate::ai::usage::AiUsage::default();
+    let mut has_usage = false;
     // Same merge as publish: in step order, later steps win.
     for step in &mut steps {
         step.ai_calls = calls.remove(step.name.as_str()).unwrap_or_default();
+        for call in &step.ai_calls {
+            if let Some(usage) = &call.usage {
+                ai_usage.add(usage);
+                has_usage = true;
+            }
+        }
         if step.status != StepStatus::Succeeded {
             continue;
         }
@@ -916,6 +919,7 @@ pub async fn get_job(State(s): State<AppState>, Id(id): Id) -> Res<Json<JobDetai
         obsidian_uri,
         job_url: format!("{}/jobs/{id}", s.config.public_url),
         ai: read_job(&dir).ok().map(|spec| spec.ai),
+        ai_usage: has_usage.then_some(ai_usage),
         job,
     }))
 }
@@ -926,12 +930,9 @@ const AI_CALL_FILES: [&str; 5] = ["prompt.md", "call.json", "out.json", "out.txt
 /// The call records in the job's `ai/`, by step name, oldest first. One directory listing; files
 /// still being written (`.tmp`) and names that are no record are left out.
 fn ai_calls(job_dir: &std::path::Path) -> BTreeMap<String, Vec<AiCall>> {
+    let ai_dir = job_dir.join("ai");
     let mut found: BTreeMap<(String, u32, u32), AiCall> = BTreeMap::new();
-    for entry in std::fs::read_dir(job_dir.join("ai"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
+    for entry in std::fs::read_dir(&ai_dir).into_iter().flatten().flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
         let Some((stem, kind)) = file.split_once('.') else {
             continue;
@@ -950,6 +951,12 @@ fn ai_calls(job_dir: &std::path::Path) -> BTreeMap<String, Vec<AiCall>> {
                 attempt,
                 index,
                 files: Vec::new(),
+                tool: None,
+                model: None,
+                started: None,
+                duration_ms: None,
+                outcome: None,
+                usage: None,
             });
         call.files.push(format!("ai/{file}"));
     }
@@ -957,6 +964,13 @@ fn ai_calls(job_dir: &std::path::Path) -> BTreeMap<String, Vec<AiCall>> {
     for ((step, _, _), mut call) in found {
         let rank = |path: &String| AI_CALL_FILES.iter().position(|kind| path.ends_with(kind));
         call.files.sort_by_key(rank);
+        let meta = crate::ai::usage::read_call_record(&ai_dir, &call.name);
+        call.tool = meta.tool;
+        call.model = meta.model;
+        call.started = meta.started;
+        call.duration_ms = meta.duration_ms;
+        call.outcome = meta.outcome;
+        call.usage = meta.usage;
         by_step.entry(step).or_default().push(call);
     }
     by_step

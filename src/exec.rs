@@ -222,7 +222,10 @@ impl Inner {
                         .iter()
                         .map(|t| ("CLAUDE_CODE_OAUTH_TOKEN", t.into())),
                 );
-                if job.ai.tool == AiTool::Codex || job.ai.transcribe_tool == Some(AiTool::Codex) {
+                if job.ai.tool == AiTool::Codex
+                    || job.ai.translate_tool == Some(AiTool::Codex)
+                    || job.ai.transcribe_tool == Some(AiTool::Codex)
+                {
                     env.extend(c.codex_home.iter().map(|h| ("CODEX_HOME", h.into())));
                 }
                 if name == StepName::VideoTranscribe {

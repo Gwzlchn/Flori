@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 
 import {
   api, duration, failedAt, failure, fileLabel, fileText, fileUrl, isActive, jobStatusText, platformText, seconds, shortTime,
-  stepLabel, stepStatusText, type Schemas,
+  stepLabel, stepStatusText, tokens, type Schemas,
 } from "../client";
 import JobMeta from "./JobMeta.vue";
 import MarkdownView from "./MarkdownView.vue";
@@ -348,7 +348,12 @@ onBeforeUnmount(() => {
               <details v-if="step.ai_calls.length" class="step-log">
                 <summary class="meta">AI 调用 {{ step.ai_calls.length }} 次</summary>
                 <details v-for="call in step.ai_calls" :key="call.name" class="ai-call" @toggle="openCall(call, $event)">
-                  <summary class="meta">第 {{ call.attempt }} 次尝试 · 第 {{ call.index }} 次调用</summary>
+                  <summary class="meta">
+                    第 {{ call.attempt }} 次尝试 · 第 {{ call.index }} 次调用
+                    <template v-if="call.tool && call.model"> · {{ call.tool }}/{{ call.model }}</template>
+                    <template v-if="call.duration_ms != null"> · {{ duration(Math.round(call.duration_ms / 1000)) }}</template>
+                    <template v-if="call.usage"> · {{ tokens(call.usage.total_tokens) }} tok ({{ tokens(call.usage.input_tokens) }} in / {{ tokens(call.usage.output_tokens) }} out)</template>
+                  </summary>
                   <div v-for="path in call.files" :key="path" class="ai-file">
                     <div class="row">
                       <small class="meta grow">{{ callFileKind(path) }}</small>

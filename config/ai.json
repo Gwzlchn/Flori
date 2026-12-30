@@ -1,15 +1,16 @@
 {
   "note_tool": "codex",
+  "translate_tool": "agy",
   "transcribe_tool": "agy",
   "tools": {
     "agy": {
-      "note": "gemini-4-carbon-high",
+      "note": "gemini-4-neon-high",
       "translate": "gemini-helium-high",
       "transcribe": "gemini-helium-high"
     },
     "codex": {
       "note": "gpt-6.3-astra",
-      "translate": "gpt-6-luna",
+      "translate": "gpt-6.2-sol",
       "transcribe": "gpt-6.3-astra"
     },
     "claude": {

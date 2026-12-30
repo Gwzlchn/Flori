@@ -390,6 +390,10 @@ pub struct AiSpec {
     pub model_transcribe: Option<String>,
     pub cli_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translate_tool: Option<AiTool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translate_cli_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcribe_tool: Option<AiTool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcribe_cli_version: Option<String>,

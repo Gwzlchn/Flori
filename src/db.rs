@@ -291,16 +291,20 @@ pub async fn steps(db: &SqlitePool, job_id: i64) -> sqlx::Result<Vec<StepInfo>> 
     .await
 }
 
+/// Per-stage AI tool selections and probed CLI versions resolved when a job is created.
+#[derive(Debug, Clone, Copy)]
+pub struct JobAi<'a> {
+    pub note: (AiTool, &'a str),
+    pub translate: (AiTool, &'a str),
+    pub transcribe: (AiTool, &'a str),
+}
+
 /// Inserts one job per source with its steps and `job.json`, in one transaction. Each result is
 /// `Ok(new job)` or `Err(existing job)` for a duplicate. A failed `job.json` write rolls back.
-#[allow(clippy::too_many_arguments)]
 pub async fn create_jobs(
     db: &SqlitePool,
     config: &Config,
-    ai_tool: AiTool,
-    cli_version: &str,
-    transcribe_tool: AiTool,
-    transcribe_cli_version: &str,
+    ai: JobAi<'_>,
     domain_id: i64,
     collection_id: Option<i64>,
     translate: TranslateMode,
@@ -368,7 +372,8 @@ pub async fn create_jobs(
             .execute(&mut *tx)
             .await?;
         }
-        let models = config.models(ai_tool);
+        let note_models = config.models(ai.note.0);
+        let translate_enabled = translate == TranslateMode::Auto;
         let is_video = pipeline == Pipeline::Video;
         let spec = JobSpec {
             job_id: id,
@@ -378,14 +383,16 @@ pub async fn create_jobs(
             collection: collection.clone(),
             translate,
             ai: AiSpec {
-                tool: ai_tool,
-                model_note: models.note.clone(),
-                model_translate: models.translate.clone(),
+                tool: ai.note.0,
+                model_note: note_models.note.clone(),
+                model_translate: config.translate_model(ai.translate.0).to_owned(),
                 model_transcribe: is_video
-                    .then(|| config.transcribe_model(transcribe_tool).to_owned()),
-                cli_version: cli_version.to_owned(),
-                transcribe_tool: is_video.then_some(transcribe_tool),
-                transcribe_cli_version: is_video.then(|| transcribe_cli_version.to_owned()),
+                    .then(|| config.transcribe_model(ai.transcribe.0).to_owned()),
+                cli_version: ai.note.1.to_owned(),
+                translate_tool: translate_enabled.then_some(ai.translate.0),
+                translate_cli_version: translate_enabled.then(|| ai.translate.1.to_owned()),
+                transcribe_tool: is_video.then_some(ai.transcribe.0),
+                transcribe_cli_version: is_video.then(|| ai.transcribe.1.to_owned()),
             },
             created: created.clone(),
             public_url: config.public_url.clone(),

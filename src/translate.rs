@@ -291,15 +291,8 @@ async fn ask_chunk(
         return Ok(texts);
     }
     let ask = |feedback: String| format!("{prompt}\n{feedback}{INPUT_MARKER}\n{payload}");
-    let reply = ai::complete(
-        env,
-        job.ai.tool,
-        model,
-        &ask(String::new()),
-        &[],
-        CHUNK_TIMEOUT,
-    )
-    .await?;
+    let tool = job.ai.translate_tool.unwrap_or(job.ai.tool);
+    let reply = ai::complete(env, tool, model, &ask(String::new()), &[], CHUNK_TIMEOUT).await?;
     let texts = match check(&reply, part) {
         Ok(texts) if texts.iter().all(Result::is_ok) => texts,
         first => {
@@ -316,8 +309,7 @@ async fn ask_chunk(
             let feedback = format!(
                 "{FEEDBACK_MARKER}\n上一次输出没有通过校验:{problem}。请修正后重新输出完整 JSON。\n"
             );
-            let reply =
-                ai::complete(env, job.ai.tool, model, &ask(feedback), &[], CHUNK_TIMEOUT).await?;
+            let reply = ai::complete(env, tool, model, &ask(feedback), &[], CHUNK_TIMEOUT).await?;
             // The re-ask must not lose what the first reply got right.
             match (check(&reply, part), first) {
                 (Ok(again), Ok(first)) => again

@@ -11,8 +11,12 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
-use crate::pipeline::{
-    AiSpec, AiTool, FeedKind, MetaValue, Pipeline, Platform, PromptName, StepName, TranslateMode,
+use crate::{
+    ai::usage::AiUsage,
+    pipeline::{
+        AiSpec, AiTool, FeedKind, MetaValue, Pipeline, Platform, PromptName, StepName,
+        TranslateMode,
+    },
 };
 
 /// Only the drift test builds the document; the server never serves it.
@@ -217,9 +221,12 @@ pub struct FeedSubmit {
     /// 1-20 items.
     pub items: Vec<FeedPick>,
     pub translate: Option<TranslateMode>,
-    /// Optional AI tool override for note and translate; omitted or null uses the server default.
+    /// Optional AI tool override for note generation; omitted or null uses the server default.
     #[serde(default)]
     pub ai_tool: Option<AiTool>,
+    /// Optional AI tool override for translation; omitted or null uses the server default.
+    #[serde(default)]
+    pub translate_tool: Option<AiTool>,
     /// Optional AI tool override for video transcription; omitted or null uses the server default.
     #[serde(default)]
     pub transcribe_tool: Option<AiTool>,
@@ -254,9 +261,12 @@ pub struct SubmitJob {
     pub collection_id: Option<i64>,
     /// Default `auto`.
     pub translate: Option<TranslateMode>,
-    /// Optional AI tool override for note and translate; omitted or null uses the server default.
+    /// Optional AI tool override for note generation; omitted or null uses the server default.
     #[serde(default)]
     pub ai_tool: Option<AiTool>,
+    /// Optional AI tool override for translation; omitted or null uses the server default.
+    #[serde(default)]
+    pub translate_tool: Option<AiTool>,
     /// Optional AI tool override for video transcription; omitted or null uses the server default.
     #[serde(default)]
     pub transcribe_tool: Option<AiTool>,
@@ -323,6 +333,9 @@ pub struct JobDetail {
     pub job_url: String,
     /// job.json's `ai`: the tool, the models for note and translate, and the CLI version.
     pub ai: Option<AiSpec>,
+    /// Aggregated token usage across this job's AI calls, when any call reported usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_usage: Option<AiUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema, sqlx::FromRow)]
@@ -363,6 +376,18 @@ pub struct AiCall {
     /// Job-relative paths, in this order where present: `.prompt.md`, `.call.json`,
     /// `.out.json` or `.out.txt`, `.err.txt`.
     pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<AiTool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<AiUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -436,12 +461,18 @@ pub struct SystemInfo {
     pub commit: String,
     /// Default AI tool and its configured models and probed CLI version.
     pub ai: AiSpec,
+    /// Default AI tool used by `translate`.
+    pub translate_tool: AiTool,
+    /// Model used by the default `translate` tool.
+    pub translate_model: String,
     /// Default AI tool used by `video-transcribe`.
     pub transcribe_tool: AiTool,
     /// All supported AI tools with their configured models and probed CLI versions.
     pub ai_tools: Vec<AiSpec>,
     /// Model used by the default `video-transcribe` tool.
     pub video_model: String,
+    /// Aggregated AI call usage statistics and recent call logs.
+    pub ai_usage: AiUsageSummary,
     /// Whether a Bilibili SESSDATA is configured. Says nothing about it still being valid.
     pub bili_login: bool,
     pub proxy: bool,
@@ -470,6 +501,49 @@ pub struct WeekUse {
     pub submitted: u32,
     /// `submitted >= weekly_goal`. The current week may still get there.
     pub met: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct AiUsageBucket {
+    pub calls: u32,
+    pub ok_calls: u32,
+    pub failed_calls: u32,
+    pub duration_ms: u64,
+    pub usage: AiUsage,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct AiModelUsage {
+    pub tool: AiTool,
+    pub model: String,
+    pub calls: u32,
+    pub ok_calls: u32,
+    pub failed_calls: u32,
+    pub duration_ms: u64,
+    pub usage: AiUsage,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct AiCallLogEntry {
+    pub job_id: i64,
+    pub job_title: Option<String>,
+    pub step: String,
+    pub name: String,
+    pub tool: AiTool,
+    pub model: String,
+    pub started: String,
+    pub duration_ms: Option<u64>,
+    pub outcome: Option<String>,
+    pub usage: Option<AiUsage>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct AiUsageSummary {
+    pub today: AiUsageBucket,
+    pub last_7d: AiUsageBucket,
+    pub total: AiUsageBucket,
+    pub by_model: Vec<AiModelUsage>,
+    pub recent_calls: Vec<AiCallLogEntry>,
 }
 
 #[cfg(test)]
