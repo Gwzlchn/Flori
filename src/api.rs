@@ -37,6 +37,7 @@ use crate::{
         crate::http::delete_collection,
         crate::http::set_feed,
         crate::http::list_feed,
+        crate::http::sync_feed,
         crate::http::submit_feed,
         crate::http::submit_job,
         crate::http::list_jobs,
@@ -167,6 +168,10 @@ pub struct Feed {
     pub kind: FeedKind,
     /// Normalized URL.
     pub url: String,
+    pub auto: bool,
+    pub translate: TranslateMode,
+    pub last_checked: Option<String>,
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -176,11 +181,22 @@ pub struct NewCollection {
     pub name: String,
 }
 
-/// `url: null` unbinds the feed.
+/// `url: null` unbinds the feed and clears auto-subscription state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SetFeed {
     pub url: Option<String>,
+    #[serde(default)]
+    pub auto: Option<bool>,
+    #[serde(default)]
+    pub translate: Option<TranslateMode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct FeedSyncResult {
+    pub collection: Collection,
+    pub created: Vec<FeedPicked>,
+    pub baseline_seeded: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, IntoParams)]
@@ -361,6 +377,10 @@ pub struct StepInfo {
     /// The step's AI CLI calls over all attempts, oldest first, from `ai/` (contract 1).
     #[sqlx(skip)]
     pub ai_calls: Vec<AiCall>,
+    /// Aggregated token usage across this step's AI calls, when any call reported usage.
+    #[sqlx(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_usage: Option<AiUsage>,
     pub started: Option<String>,
     pub finished: Option<String>,
 }

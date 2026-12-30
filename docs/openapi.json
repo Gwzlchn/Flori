@@ -337,6 +337,77 @@
         }
       }
     },
+    "/api/collections/{id}/feed/sync": {
+      "post": {
+        "tags": [
+          "crate::http"
+        ],
+        "operationId": "sync_feed",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeedSyncResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/domains": {
       "get": {
         "tags": [
@@ -1345,6 +1416,11 @@
             "format": "double",
             "description": "Provider-reported list cost in USD when present (currently Claude CLI)."
           },
+          "estimated_cost_usd": {
+            "type": "number",
+            "format": "double",
+            "description": "Provider-reported cost when present, otherwise estimated from `config/ai.json` pricing."
+          },
           "input_tokens": {
             "type": "integer",
             "format": "int64",
@@ -1560,11 +1636,31 @@
         "type": "object",
         "required": [
           "kind",
-          "url"
+          "url",
+          "auto",
+          "translate"
         ],
         "properties": {
+          "auto": {
+            "type": "boolean"
+          },
           "kind": {
             "$ref": "#/components/schemas/FeedKind"
+          },
+          "last_checked": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "translate": {
+            "$ref": "#/components/schemas/TranslateMode"
           },
           "url": {
             "type": "string",
@@ -1759,6 +1855,28 @@
               "$ref": "#/components/schemas/FeedPicked"
             },
             "description": "Items that already had a job in this collection."
+          }
+        }
+      },
+      "FeedSyncResult": {
+        "type": "object",
+        "required": [
+          "collection",
+          "created",
+          "baseline_seeded"
+        ],
+        "properties": {
+          "baseline_seeded": {
+            "type": "boolean"
+          },
+          "collection": {
+            "$ref": "#/components/schemas/Collection"
+          },
+          "created": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FeedPicked"
+            }
           }
         }
       },
@@ -2146,8 +2264,24 @@
       },
       "SetFeed": {
         "type": "object",
-        "description": "`url: null` unbinds the feed.",
+        "description": "`url: null` unbinds the feed and clears auto-subscription state.",
         "properties": {
+          "auto": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "translate": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TranslateMode"
+              }
+            ]
+          },
           "url": {
             "type": [
               "string",
@@ -2188,6 +2322,17 @@
               "$ref": "#/components/schemas/AiCall"
             },
             "description": "The step's AI CLI calls over all attempts, oldest first, from `ai/` (contract 1)."
+          },
+          "ai_usage": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AiUsage",
+                "description": "Aggregated token usage across this step's AI calls, when any call reported usage."
+              }
+            ]
           },
           "attempts": {
             "type": "integer",

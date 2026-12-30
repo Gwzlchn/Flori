@@ -12,7 +12,7 @@ use axum::{Json, extract::State};
 use time::{Date, Duration, OffsetDateTime, macros::offset};
 
 use crate::{
-    ai::usage::read_call_record,
+    ai::usage::{ModelPricing, read_call_record},
     api::{AiCallLogEntry, AiModelUsage, AiUsageBucket, AiUsageSummary, SystemInfo, WeekUse},
     db,
     http::{AppState, Error},
@@ -41,7 +41,12 @@ pub async fn get_system(State(s): State<AppState>) -> Result<Json<SystemInfo>, E
         .fetch_all(&s.db)
         .await?;
     let title_map: HashMap<i64, Option<String>> = titles.into_iter().collect();
-    let ai_usage = collect_ai_usage(&db::jobs_root(&config.data_dir), &title_map, today);
+    let ai_usage = collect_ai_usage(
+        &db::jobs_root(&config.data_dir),
+        &title_map,
+        today,
+        &config.pricing,
+    );
     let tools = s.exec.tools();
     // Sizes of the filesystem under the data directory; a failed statvfs only blanks them.
     let disk = rustix::fs::statvfs(&config.data_dir).ok();
@@ -113,6 +118,7 @@ fn collect_ai_usage(
     jobs_dir: &Path,
     titles: &HashMap<i64, Option<String>>,
     today: Date,
+    pricing: &BTreeMap<String, ModelPricing>,
 ) -> AiUsageSummary {
     let today_str = today.to_string();
     let seven_days_ago = (today - Duration::days(6)).to_string();
@@ -141,7 +147,7 @@ fn collect_ai_usage(
             let Some((step, _)) = head.rsplit_once("-a") else {
                 continue;
             };
-            let meta = read_call_record(&ai_dir, stem);
+            let meta = read_call_record(&ai_dir, stem, pricing);
             let Some(tool) = meta.tool else {
                 continue;
             };

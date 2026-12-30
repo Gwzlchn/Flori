@@ -18,6 +18,7 @@ use std::{collections::BTreeMap, env, path::Path, path::PathBuf, process::ExitCo
 
 use serde::Deserialize;
 
+use ai::usage::ModelPricing;
 use pipeline::{AiTool, StepFailure, StepName};
 
 const BUILTIN_AI_CONFIG: &str = include_str!("../config/ai.json");
@@ -31,13 +32,15 @@ pub struct ToolModels {
     pub transcribe: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AiDefaults {
     note_tool: AiTool,
     translate_tool: AiTool,
     transcribe_tool: AiTool,
     tools: BTreeMap<AiTool, ToolModels>,
+    #[serde(default)]
+    pricing: BTreeMap<String, ModelPricing>,
 }
 
 /// Runtime configuration. Environment variables override defaults loaded from `config/ai.json`.
@@ -63,6 +66,9 @@ pub struct Config {
     pub translate_tool: AiTool,
     pub transcribe_tool: AiTool,
     pub ai_models: BTreeMap<AiTool, ToolModels>,
+    pub pricing: BTreeMap<String, ModelPricing>,
+    /// Background feed poll interval in minutes; 0 disables polling.
+    pub feed_interval_mins: u64,
     pub bili_sessdata: Option<String>,
     pub claude_oauth_token: Option<String>,
     pub codex_home: Option<PathBuf>,
@@ -83,6 +89,20 @@ fn parse_ai_defaults(raw: &str, source: &str) -> Result<AiDefaults, String> {
         ] {
             if value.trim().is_empty() {
                 return Err(format!("{source}: tools.{tool}.{field} must not be empty"));
+            }
+        }
+    }
+    for (model, price) in &defaults.pricing {
+        for (field, value) in [
+            ("input", price.input),
+            ("cache_read", price.cache_read),
+            ("cache_write", price.cache_write),
+            ("output", price.output),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(format!(
+                    "{source}: pricing.{model}.{field} must be a non-negative finite number"
+                ));
             }
         }
     }
@@ -131,26 +151,11 @@ impl Config {
         for tool in AiTool::ALL {
             let prefix = tool.as_str().to_ascii_uppercase();
             let def = &defaults.tools[&tool];
-            let note = optional(&format!("FLORI_{prefix}_MODEL_NOTE"))
-                .or_else(|| {
-                    (tool == ai_tool)
-                        .then(|| optional("FLORI_AI_MODEL_NOTE"))
-                        .flatten()
-                })
-                .unwrap_or_else(|| def.note.clone());
+            let note =
+                optional(&format!("FLORI_{prefix}_MODEL_NOTE")).unwrap_or_else(|| def.note.clone());
             let translate = optional(&format!("FLORI_{prefix}_MODEL_TRANSLATE"))
-                .or_else(|| {
-                    (tool == ai_tool)
-                        .then(|| optional("FLORI_AI_MODEL_TRANSLATE"))
-                        .flatten()
-                })
                 .unwrap_or_else(|| def.translate.clone());
             let transcribe = optional(&format!("FLORI_{prefix}_MODEL_TRANSCRIBE"))
-                .or_else(|| {
-                    (tool == AiTool::Agy)
-                        .then(|| optional("FLORI_AGY_MODEL_VIDEO"))
-                        .flatten()
-                })
                 .unwrap_or_else(|| def.transcribe.clone());
             ai_models.insert(
                 tool,
@@ -161,6 +166,12 @@ impl Config {
                 },
             );
         }
+        let feed_interval_mins = match optional("FLORI_FEED_INTERVAL_MINS") {
+            Some(raw) => raw.parse::<u64>().map_err(|_| {
+                format!("FLORI_FEED_INTERVAL_MINS must be a non-negative integer, got {raw:?}")
+            })?,
+            None => 60,
+        };
         Ok(Config {
             listen: var_or("FLORI_LISTEN", "0.0.0.0:8780"),
             web_user: var_or("FLORI_WEB_USER", "flori"),
@@ -178,6 +189,8 @@ impl Config {
             translate_tool,
             transcribe_tool,
             ai_models,
+            pricing: defaults.pricing,
+            feed_interval_mins,
             bili_sessdata: optional("FLORI_BILI_SESSDATA"),
             claude_oauth_token: optional("CLAUDE_CODE_OAUTH_TOKEN"),
             codex_home: optional("CODEX_HOME").map(PathBuf::from),
@@ -262,6 +275,8 @@ async fn run_server(config: Arc<Config>) -> Result<(), String> {
         .await
         .map_err(|e| format!("open database: {e}"))?;
     let exec = exec::start(db.clone(), config.clone()).await?;
+    let refresh = http::FeedRefresh::default();
+    http::spawn_feed_poller(db.clone(), config.clone(), exec.clone(), refresh.clone());
     let listener = tokio::net::TcpListener::bind(&config.listen)
         .await
         .map_err(|e| format!("bind {}: {e}", config.listen))?;
@@ -270,7 +285,7 @@ async fn run_server(config: Arc<Config>) -> Result<(), String> {
         env!("CARGO_PKG_VERSION"),
         config.listen
     );
-    let app = http::router(http::AppState { db, exec, config });
+    let app = http::router_with_refresh(http::AppState { db, exec, config }, refresh);
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
@@ -343,6 +358,9 @@ mod tests {
             defaults.tools[&AiTool::Agy].transcribe,
             "gemini-helium-high"
         );
+        assert_eq!(defaults.pricing.len(), 7);
+        assert_eq!(defaults.pricing["gpt-6.2-sol"].cache_read, 0.125);
+        assert_eq!(defaults.pricing["claude-opus-5-5"].output, 25.0);
     }
 
     #[test]

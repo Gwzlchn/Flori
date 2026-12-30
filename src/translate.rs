@@ -165,7 +165,7 @@ pub(crate) async fn run_with(job_dir: &Path, out_dir: &Path, env: &Env) -> StepR
     Ok(())
 }
 
-/// The language code video-transcribe recorded (whisper's guess or the subtitle track's).
+/// The language code video-transcribe recorded.
 fn transcribed_language(job_dir: &Path) -> Result<Option<String>, StepFailure> {
     let (_, manifest) = pipeline::prior_step(job_dir, StepName::VideoTranscribe)?;
     Ok(match manifest.meta.get("language") {
@@ -208,8 +208,7 @@ fn chinese_subtitle(
 /// chunk, the id in it and what the last reply usable as a whole got wrong.
 type Reply = Result<String, String>;
 
-/// Replies to `prompt` for every segment, chunk by chunk: translations, or the punctuated
-/// transcript.
+/// Replies to `prompt` for every segment, chunk by chunk.
 async fn ask_all(
     env: &Env,
     job: &JobSpec,

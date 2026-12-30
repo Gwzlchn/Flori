@@ -307,17 +307,12 @@ fn republishing_the_same_job_is_a_no_op_and_others_get_20() {
 }
 
 #[test]
-fn notes_without_job_id_are_recognized_by_job_url() {
+fn published_by_matches_only_job_id() {
     let dir = tempfile::tempdir().unwrap();
     let note = dir.path().join("n.md");
-    let (key, url) = ("yt-abc-123456", "http://nas.lan:8780/jobs/12");
+    let key = "yt-abc-123456";
     let cases = [
-        ("---\njob_url: \"http://nas.lan:8780/jobs/12\"\n---\n", true),
-        (
-            "---\njob_url: \"http://nas.lan:8780/jobs/13\"\n---\n",
-            false,
-        ),
-        // job_id decides once it is there.
+        // Matching job_id wins even if job_url changed.
         (
             "---\njob_id: \"yt-abc-123456\"\njob_url: \"http://other/jobs/1\"\n---\n",
             true,
@@ -326,13 +321,18 @@ fn notes_without_job_id_are_recognized_by_job_url() {
             "---\njob_id: \"yt-abc-654321\"\njob_url: \"http://nas.lan:8780/jobs/12\"\n---\n",
             false,
         ),
+        // Missing job_id is no longer matched by job_url.
+        (
+            "---\njob_url: \"http://nas.lan:8780/jobs/12\"\n---\n",
+            false,
+        ),
         // Only frontmatter counts.
         ("---\ntitle: \"t\"\n---\njob_id: \"yt-abc-123456\"\n", false),
         ("job_id: \"yt-abc-123456\"\n", false),
     ];
     for (text, want) in cases {
         fs::write(&note, text).unwrap();
-        assert_eq!(published_by(&note, key, url), want, "{text}");
+        assert_eq!(published_by(&note, key), want, "{text}");
     }
 }
 
@@ -480,10 +480,8 @@ fn video_uses_translated_transcript_and_collection() {
         &fetched,
     );
     let transcribed = [
-        ("origin", MetaValue::Text("subtitle".into())),
-        ("subtitle_kind", MetaValue::Text("ai".into())),
+        ("origin", MetaValue::Text("ai".into())),
         ("language", MetaValue::Text("zh".into())),
-        ("language_probability", MetaValue::Float(0.99)),
     ];
     fx.step(
         2,
@@ -684,19 +682,23 @@ fn source_fields_take_only_usable_values() {
     let transcript =
         |pairs: &[(&str, MetaValue)]| source_fields(StepName::VideoTranscribe, &meta(pairs));
     assert_eq!(
-        transcript(&[("origin", text("whisper")), ("language", text("en"))]),
-        [("transcript", json!("whisper"))]
+        transcript(&[("origin", text("ai")), ("language", text("en"))]),
+        [("transcript", json!("ai"))]
     );
     assert_eq!(
+        transcript(&[("origin", text("ai+subtitle"))]),
+        [("transcript", json!("ai+subtitle"))]
+    );
+    // Legacy origins are no longer accepted.
+    assert!(transcript(&[("origin", text("whisper"))]).is_empty());
+    assert!(
         transcript(&[
             ("origin", text("subtitle")),
             ("subtitle_kind", text("manual"))
-        ]),
-        [("transcript", json!("manual"))]
+        ])
+        .is_empty()
     );
-    // A subtitle of unknown kind says nothing about who wrote it.
-    assert!(transcript(&[("origin", text("subtitle"))]).is_empty());
-    assert!(transcript(&[("origin", text("subtitle")), ("subtitle_kind", text("x"))]).is_empty());
+    assert!(transcript(&[("origin", text("subtitle")), ("subtitle_kind", text("ai"))]).is_empty());
     let minutes = |ms: i64| {
         source_fields(
             StepName::VideoFetch,

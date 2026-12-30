@@ -62,7 +62,7 @@ env    env_clear 后只注入 PATH LANG=C.UTF-8 HOME TMPDIR FLORI_STEP FLORI_ATT
 | video-fetch(youtube) | HTTPS_PROXY、HTTP_PROXY = $FLORI_VIDEO_PROXY,未设时 $FLORI_PROXY,NO_PROXY/no_proxy=localhost,127.0.0.1,::1 |
 | video-fetch(bilibili) | FLORI_BILI_SESSDATA(服务端有值时才传);不带代理 |
 | publish | FLORI_VAULT_DIR=$DATA/vault |
-| video-transcribe、note、translate | HTTPS_PROXY、HTTP_PROXY = $FLORI_PROXY,NO_PROXY/no_proxy=localhost,127.0.0.1,::1;CLAUDE_CODE_DISABLE_CLAUDE_MDS=1;DISABLE_AUTOUPDATER=1;DISABLE_UPDATES=1;CLAUDE_CODE_OAUTH_TOKEN(存在时);CODEX_HOME(tool=codex 时);FLORI_AI_LOG_DIR;FLORI_PROMPTS_DIR;video-transcribe 另加 FLORI_CACHE_DIR 与 FLORI_VIDEO_MODEL;translate 另加 FLORI_CACHE_DIR |
+| video-transcribe、note、translate | HTTPS_PROXY、HTTP_PROXY = $FLORI_PROXY,NO_PROXY/no_proxy=localhost,127.0.0.1,::1;CLAUDE_CODE_DISABLE_CLAUDE_MDS=1;DISABLE_AUTOUPDATER=1;DISABLE_UPDATES=1;CLAUDE_CODE_OAUTH_TOKEN(存在时);CODEX_HOME(tool=codex 时);FLORI_AI_LOG_DIR;FLORI_PROMPTS_DIR;video-transcribe 另加 FLORI_CACHE_DIR;translate 另加 FLORI_CACHE_DIR |
 | feed.py(不是步骤,同样 env_clear) | FLORI_VIDEO_PROXY(取值同 video-fetch(youtube) 的代理,只经 yt-dlp `--proxy` 使用,B站请求显式不走代理)、FLORI_BILI_SESSDATA |
 
 ### 步骤表
@@ -131,7 +131,7 @@ env    env_clear 后只注入 PATH LANG=C.UTF-8 HOME TMPDIR FLORI_STEP FLORI_ATT
   - 有任何问题时带反馈再问 1 次。两次回复都整块不合格时退出 10;否则每段用重问回复里合格的文字,没有时用第一次回复里合格的,两次都不合格的段保留原文,占位符还原,与原文一字不差:论文写原文块,视频同没有中文的节只写原文。每个这样的段在 job.log 记一行块号、id 与原因,步骤照常成功。
   - 超过 25 块不调用 AI:只写 meta.skipped_reason=too_long 与块数,退出 0;笔记与原文照常发布,详情页显示原因。用 subtitle_zh 翻译的视频不受此限。
 - note:
-  - 一次调用同时发原文与图,图按序号 [N] 列出,序号即附图顺序。视频按时间顺序发 sections 里的全部关键帧,每张写时间、视觉说明与该节小标题(无小标题时取文字前 150 字);笔记每个要点只要有能说明它的画面就配一张。论文按 figures.json 的顺序发每个图的全部图片,每张都写该图的 "label: caption" 前 300 字;只取 arxiv-convert 的 manifest.assets 里有的名字,同一张图只发一次。没有 figures.json(早于它转换的论文)时不发图。
+  - 一次调用同时发原文与图,图按序号 [N] 列出,序号即附图顺序。视频按时间顺序发 sections 里的全部关键帧,每张写时间、视觉说明与该节小标题(无小标题时取文字前 150 字);笔记每个要点只要有能说明它的画面就配一张。论文按 figures.json 的顺序发每个图的全部图片,每张都写该图的 "label: caption" 前 300 字;只取 arxiv-convert 的 manifest.assets 里有的名字,同一张图只发一次;arxiv-convert 的 manifest 缺少 figures 时退出 20。
   - 图数和总量不设固定上限,只受单次请求的两条上限约束:至多 600 张,超出时视频按时间、论文按位置均匀取;缩图之后所发图片的 base64 合计至多 20 MiB(API 单次请求体上限 32 MB,含正文,留出余量),超出时按序号位置均匀丢图,首尾保留,job.log 记一行。
   - 只发内容确实是 jpeg、png、gif、webp 的图,media_type 按文件头判断,不看扩展名;扩展名是图片但内容不是的文件跳过。
   - SVG(去掉 BOM、XML 声明等处理指令、注释与 doctype 后根元素是 `<svg`;doctype 带内部子集 `[` 的不算)由 ffmpeg 的 librsvg 解码器画成 PNG 只送模型:SVG 经 stdin 送入(`-f svg_pipe -frame_size <字节数> -i pipe:0`,`-protocol_whitelist pipe`),没有文件名,相对引用与外部引用都解析不到;先画成长边上限那么宽,像素超过上限平方的两倍(`-max_pixels`)时改画成那么高,声明的尺寸只决定宽高比,两种都画不出的跳过;画好后按预乘 alpha 铺白底,再按下条的上限检查。超时与环境变量同下条的缩图;失败只在 job.log 记一行,ffmpeg 的报错并入这一行。
@@ -163,7 +163,7 @@ claude -p --model <必填> --tools "" --input-format stream-json --output-format
   - 调用前写 prompt.md 与 call.json。prompt.md 是发出的文字原样,图片块写成 `<image 路径>`,claude 的 `[N]` 标签照写。call.json 有 tool、model、cli_version(取 job.json)、argv、images(每张图所示 job 文件的相对路径,送的是缩小副本时也写原图)与 started。
   - 调用后补全 call.json:finished、duration_ms、timed_out、exit_code、signal、outcome(ok|failed)、error_class(auth|retry|permanent)、error 与 usage(从 CLI stdout 解析出的规范化 token 用量,无用量时为 null)。stdout 原样写成 out.json(非空且每个非空行都是 JSON 时)或 out.txt,stderr 末尾 16 KiB 写成 err.txt。若运行在 `$DATA/jobs/<id>/` 下,同时向 `$DATA/ai-usage.jsonl` 追加一行用量日志。不论回复之后能否通过校验都写;translate 带反馈的重问是另一次调用。
   - 记录不含环境变量,所以没有令牌和代理口令。写失败只在 job.log 记一行,不影响步骤。model 为空、图片被拒的调用不启动 CLI,也不写;CLI 启动失败(如不在 PATH)时照常写,exit_code 为 null,out.txt 为空;被 SIGTERM 中止的调用只留调用前的两个文件。
-  - translate 缓存命中的块不调用、不写记录,只在 job.log 记一行。加标点对采用的每处同音替换和还原的每处改动各记一行 `punctuate [MM:SS] corrected|reverted "原文" -> "回复"`,回复用不上、保留原文的节记 `kept as transcribed`;这是从 AI 回复里取用了什么的记录。
+  - translate 缓存命中的块不调用、不写记录,只在 job.log 记一行。
 - codex:`--ask-for-approval never exec --ignore-user-config --ignore-rules --skip-git-repo-check --sandbox read-only --ephemeral --color never --json [--image <file>]… --model M -c history.persistence="none" -c web_search="disabled" -C <空目录> --output-last-message <file> -`。`--image` 每张图一次,放在 `--model` 之前,因为它会吞掉后面的多个值。省略 `--strict-config` 以兼容宿主机新版 `config.toml`。
 - agy:`--no-server --sandbox --dangerously-skip-permissions --disable-slash-commands --settings {"showHeadlessSessions":false} --model M --input-format stream-json --output-format stream-json`。stdin 是单行 NDJSON `{"event":"user","message":{"content": <text>}}`;视频或图片以软链(失败则复制)放入本次调用的临时 `cwd/`(`video.mp4` 或 `img-N.<ext>`)。成功判据:stdout 里 `event=result` 的事件 `result.status=="SUCCESS"`、`response` 非空且退出码 0。
 
@@ -180,7 +180,7 @@ $DATA/vault/<FLORI_VAULT_NAME>/<domain>/<collection | unsorted>/<YYYY-MM-DD>-<bi
 
 - 日期取 job.json 的 created(+08:00),retry 不会换文件夹。arXiv 的 source_id 去掉版本号,`/` 换成 `_`,如 `hep-th_9711200`。
 - 主笔记用标题命名。标题清洗:NFC,去掉 `\/:*?"<>|#^[]` 与控制字符,压缩空白,去掉首尾的点(点开头在 Obsidian 里是隐藏文件),不超过 100 UTF-8 字节,截断不切开字符。清洗结果为空时用 source id;与 transcript、original、translation、assets 忽略大小写相同时,文件名为 `<结果> 笔记.md`。
-- 发布:删除残留的 publish.tmp 后重新组装;`mkdir -p` 父目录后 rename 到最终路径。目标已存在且主笔记 frontmatter 的 job_id 等于本 job 的字符串 id → 视为上次已发布,补写 manifest 后退出 0;frontmatter 没有 job_id 的旧笔记改比 job_url;其它"已存在"退出 20。同一文件系统内 rename 是原子的。
+- 发布:删除残留的 publish.tmp 后重新组装;`mkdir -p` 父目录后 rename 到最终路径。目标已存在且主笔记 frontmatter 的 job_id 等于本 job 的字符串 id → 视为上次已发布,补写 manifest 后退出 0;其它"已存在"退出 20。同一文件系统内 rename 是原子的。
 - 文件夹名建好后不能改,因为 Remotely Save 把改名当成删除加新增。服务端从不修改或删除 vault 里已有的内容。
 - 视频文件不进 vault,留在 jobs/<id>/,网页详情页可播放。
 
@@ -190,7 +190,7 @@ $DATA/vault/<FLORI_VAULT_NAME>/<domain>/<collection | unsorted>/<YYYY-MM-DD>-<bi
 | description | 笔记"一句话总结"一节的纯文本,单行;没有这一节或为空时不写 |
 | source_url | 原始链接 |
 | platform、source_id | bilibili/youtube/arxiv 与平台 ID |
-| uploader、published、duration_min、transcript | 视频:video-fetch 的 uploader、published(YYYY-MM-DD)与 duration_ms 四舍五入的整分钟数(不足半分钟记 1);transcript 是 video-transcribe 的来源,ai、ai+subtitle(旧任务含 whisper、manual、ai) |
+| uploader、published、duration_min、transcript | 视频:video-fetch 的 uploader、published(YYYY-MM-DD)与 duration_ms 四舍五入的整分钟数(不足半分钟记 1);transcript 是 video-transcribe 的来源,ai、ai+subtitle |
 | authors、published、arxiv_version、arxiv_category | arXiv:arxiv-fetch 的 authors(数组)、published、version 与 primary_category |
 | domain、collection | 领域与集合的名字原样(规则见契约 3);无集合为 "" |
 | created | ISO 时间 +08:00 |
@@ -208,24 +208,25 @@ $DATA/vault/<FLORI_VAULT_NAME>/<domain>/<collection | unsorted>/<YYYY-MM-DD>-<bi
 
 ## 契约 3:HTTP API
 
-23 个操作,按方法加路径计。请求与响应的字段以 `docs/openapi.json` 为准,它由 `src/api.rs` 生成,`just openapi` 更新。
+24 个操作,按方法加路径计。请求与响应的字段以 `docs/openapi.json` 为准,它由 `src/api.rs` 生成,`just openapi` 更新。
 
 | 端点 | 说明 |
 |---|---|
 | GET/POST /api/domains,DELETE /api/domains/{id} | name 即 vault 文件夹名与笔记的标签,规则见下,不可改;不合法 400 invalid_name;忽略大小写重名 409;仍有集合或 job 时删除 409 |
 | GET/POST /api/collections,DELETE /api/collections/{id} | 同上,属于某个领域,同一领域内忽略大小写不重名;`unsorted` 保留给无集合的 job,忽略大小写不能用作集合名(400 invalid_name);领域不存在 404;有 job 时删除 409 |
-| PUT /api/collections/{id}/feed | {url\|null};解析为 6 种 kind 之一并规范化后存 feed_url;解析不了 400 invalid_url;null 解绑 |
-| GET /api/collections/{id}/feed?limit=30 | 同步调用 feed.py(limit 1–100,超时 60s),每条附 job:{id,status}\|null;未绑定 400 invalid_request;已有刷新在跑或上次刷新开始不到 10s(失败或中途断开的刷新同样计时)409;上游失败 502 upstream,message 取 feed.py stderr 最后一行 |
+| PUT /api/collections/{id}/feed | {url\|null, auto?, translate?};解析为 6 种 kind 之一并规范化后存 feed_url;解析不了 400 invalid_url;url 变更时清空 feed_baseline/feed_checked/feed_error;null 解绑并重置 auto=false、translate=auto 与上述三项;返回 Collection(Feed 含 auto、translate、last_checked、last_error) |
+| GET /api/collections/{id}/feed?limit=30 | 同步调用 feed.py(limit 1–100,超时 60s),每条附 job:{id,status}\|null,同时更新 last_checked/last_error;feed_auto=true 且无基线时用本次结果初始化基线;未绑定 400 invalid_request;已有刷新在跑或上次刷新开始不到 10s(失败或中途断开的刷新同样计时)409;上游失败 502 upstream,message 取 feed.py stderr 最后一行 |
+| POST /api/collections/{id}/feed/sync | 同步拉取 30 条订阅项:首次无基线只记录基线并返回 {collection, created:[], baseline_seeded:true};有基线时最多将 5 条未见过的合法视频按从旧到新以 feed.translate 与服务端默认 AI 工具入队并更新基线(去重、至多 200 条);未绑定 400,集合不存在 404,冷却或并发 409,上游失败 502(同时记录 last_checked/last_error)。后台轮询间隔由 `FLORI_FEED_INTERVAL_MINS` 控制(默认 60,0 关闭),启动 15s 后先扫到期或无基线的自动订阅集合,集合间休眠 12s |
 | POST /api/collections/{id}/feed/jobs | {items:[{platform,source_id}], translate?, ai_tool?, translate_tool?, transcribe_tool?};每批 1–20 条,超出 400 invalid_request;服务端校验 ID 并自己拼 URL;一个事务内插入;返回 {created, skipped},每项带 job |
 | POST /api/jobs | {url, domain_id, collection_id?, translate?, ai_tool?, translate_tool?, transcribe_tool?};识别不了 400 invalid_url;领域或集合不存在 404;重复 409 conflict 并带已有任务的整数 id;成功 201 |
 | GET /api/jobs?limit= | 按 id 倒序,默认 200 条;筛选在前端做。每项的 id 是整数主键,用于所有 /api/jobs/{id} 端点;job_key 是契约 2 的字符串 id(frontmatter 的 job_id),由 platform、source_id、created 现算,不建列,没有端点接受它。author(视频的 uploader,论文的 authors 用 ", " 连接)、published(YYYY-MM-DD)、duration_ms(视频)、description(publish 的 meta.description)在 publish 成功时由服务端从 video-fetch 或 arxiv-fetch 与 publish 的 manifest.meta 写进 jobs 的同名列,只供列表与筛选;此前、来源没给或早于这些列发布的任务为 null,不回填 |
-| GET /api/jobs/{id} | job、steps、files、assets、preview_base、vault_path、obsidian_uri、job_url、ai(job.json 的 ai,读不到时为 null);files 是各步 manifest.files 按 publish 规则合并的结果;每步带 meta(成功步骤的 manifest.meta 原样,其余为空对象)与 files(本步自己的 manifest.files,不受后续步骤覆盖,路径相对 job 目录),以及 manifest 的 skipped_reason;每步另带 ai_calls[{name, attempt, index, files}],即 ai/ 里本步各次尝试的调用记录,按尝试与序号排序,files 是 job 内相对路径,按 prompt.md、call.json、out.json\|out.txt、err.txt 排列,失败的步骤也列出;记录里是不可信的转写与模型文字,前端只按纯文本显示,经 files 端点按需读取;obsidian_uri 由 publish 的 vault_path 去掉开头的 vault 名、拼上 note_file 得到 |
+| GET /api/jobs/{id} | job、steps、files、assets、preview_base、vault_path、obsidian_uri、job_url、ai(job.json 的 ai,读不到时为 null)、ai_usage(全任务聚合用量);files 是各步 manifest.files 按 publish 规则合并的结果;每步带 meta(成功步骤的 manifest.meta 原样,其余为空对象)与 files(本步自己的 manifest.files,不受后续步骤覆盖,路径相对 job 目录),以及 manifest 的 skipped_reason;每步另带 ai_usage(本步所有调用聚合,有用量时出现)与 ai_calls[{name, attempt, index, files}],即 ai/ 里本步各次尝试的调用记录,按尝试与序号排序,files 是 job 内相对路径,按 prompt.md、call.json、out.json\|out.txt、err.txt 排列,失败的步骤也列出;记录里是不可信的转写与模型文字,前端只按纯文本显示,经 files 端点按需读取;obsidian_uri 由 publish 的 vault_path 去掉开头的 vault 名、拼上 note_file 得到 |
 | GET /api/jobs/{id}/logs?offset= | 返回 job.log 从 offset 起的完整行(每次最多约 256KiB;单行超过上限时按字符边界切开)与 next_offset;offset 超出文件末尾 400 invalid_request;前端每 1.5s 轮询 |
 | POST /api/jobs/{id}/retry、/cancel | retry 只对 failed 与 canceled,从失败或取消的那一步继续;cancel 对 queued 与 running,杀进程组;其它状态 409 |
 | GET /api/jobs/{id}/files/{*path} | canonicalize 后必须在 job 目录内,否则 404;支持 HTTP Range;Content-Type 按扩展名取,文本类型(text/*、application/json)加 `; charset=utf-8`,`.srt` 按 `text/plain; charset=utf-8`,其余原样;所有响应只带一个 `Content-Security-Policy: sandbox allow-same-origin; frame-ancestors 'none'` 与 `X-Content-Type-Options: nosniff`:外部 HTML 不能运行脚本或提交表单,它引用的图片仍按同源加载 |
 | GET /api/prompts,PUT/DELETE /api/prompts/{name} | 五个提示词,每项 name、label(中文名)、default_text(内置文本)、text(步骤现在开始时用的文本)与 customized(是否存了改写);PUT {text} 存改写并返回该项;DELETE 删掉改写,恢复内置文本,没有改写时同样 204 |
 | GET /api/domains/{id}/prompts,PUT /api/domains/{id}/prompts/{name} | 该领域对五个提示词的领域要求:text(没有时为空串)与 base(该提示词的 text,只供显示);PUT {text} 存领域要求并返回该项,空文本即删除;领域不存在 404 |
-| GET /api/system | 只读的运行状况,供"关于与系统"页。响应是手写的白名单结构体,从不序列化整个配置;密钥与可能带口令的值只报有无。commit 在构建时由 `just image` 注入,其它构建为 unknown;AI CLI 与 yt-dlp 的版本在服务启动时各取一次,请求时不起子进程,取不到为 unknown;磁盘两项在 statvfs 失败时为 null;weeks 是本周与此前三周,新的在前,周从周一起按 +08:00,按创建的任务计,不论结果;ai_usage 汇总 `jobs/*/ai/*.call.json`(缺 usage 时回读 `.out.json`)得出今日/近 7 天/累计用量、按模型分布与最近 25 条调用日志 |
+| GET /api/system | 只读的运行状况,供"关于与系统"页。响应是手写的白名单结构体,从不序列化整个配置;密钥与可能带口令的值只报有无。commit 在构建时由 `just image` 注入,其它构建为 unknown;AI CLI 与 yt-dlp 的版本在服务启动时各取一次,请求时不起子进程,取不到为 unknown;磁盘两项在 statvfs 失败时为 null;weeks 是本周与此前三周,新的在前,周从周一起按 +08:00,按创建的任务计,不论结果;ai_usage 汇总 `jobs/*/ai/*.call.json`(缺 usage 时回读 `.out.json`)得出今日/近 7 天/累计用量、按模型分布与最近 25 条调用日志,AiUsage 含 `estimated_cost_usd`(有 cost_usd 时沿用,否则按 `config/ai.json` 的 `pricing` 表估算) |
 | GET /api/health | {version};唯一不要求认证的端点 |
 
 - 领域与集合的名字:先转成 NFC 再校验并原样保存;1–32 个字符,可以是中文。任何位置都不能有空白(领域名是 Obsidian 标签)、控制字符或不可见字符,不能含 `/ \ : * ? " < > | # ^ [ ] , ;`;不能以 `.` 或 `-` 开头,也不能以 `.` 结尾,Windows 会去掉文件夹名末尾的点。不可见字符指零宽空格、软连字符与方向控制符:U+00AD、U+061C、U+180E、U+200B、U+200E、U+200F、U+202A–U+202E、U+2060–U+2064、U+2066–U+206F、U+FEFF;emoji 用的零宽连接符 U+200D 可以。已建的名字不重新校验。手机、macOS、Windows 的文件系统不分大小写,所以重名与 `unsorted` 都忽略大小写比较。

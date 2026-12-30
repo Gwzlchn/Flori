@@ -451,3 +451,70 @@ async fn refusals_answer_on_the_held_connection() {
         ErrorCode::NotFound
     );
 }
+
+#[tokio::test]
+async fn feed_writes_ignore_stale_feed_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = pool(dir.path()).await;
+    let domain = create_domain(&db, "ml").await.unwrap().unwrap().id;
+    let coll = create_collection(&db, domain, "chan")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let url_a = "https://www.youtube.com/@a/videos";
+    let url_b = "https://www.youtube.com/@b/videos";
+    set_feed(&db, coll, Some(url_a), Some(true), None)
+        .await
+        .unwrap()
+        .unwrap();
+    // Simulate URL change mid-fetch.
+    set_feed(&db, coll, Some(url_b), None, None)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(
+        !record_feed_ok(
+            &db,
+            coll,
+            url_a,
+            "2026-12-30T00:00:00+08:00",
+            Some(&["v1".into()])
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !record_feed_error(&db, coll, url_a, "2026-12-30T00:00:00+08:00", "boom")
+            .await
+            .unwrap()
+    );
+    let feed = get_collection(&db, coll)
+        .await
+        .unwrap()
+        .unwrap()
+        .feed
+        .unwrap();
+    assert_eq!(feed.url, url_b);
+    assert_eq!(feed.last_checked, None);
+    assert_eq!(feed.last_error, None);
+    assert_eq!(get_feed_baseline(&db, coll).await.unwrap(), None);
+
+    // Matching URL succeeds.
+    assert!(
+        record_feed_ok(
+            &db,
+            coll,
+            url_b,
+            "2026-12-30T00:01:00+08:00",
+            Some(&["v2".into()])
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+        get_feed_baseline(&db, coll).await.unwrap(),
+        Some(vec!["v2".into()])
+    );
+}

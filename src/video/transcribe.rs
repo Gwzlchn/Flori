@@ -93,8 +93,10 @@ pub(crate) async fn transcribe_with(job_dir: &Path, out_dir: &Path, env: &Env) -
         .collect();
     let video_size = fs::metadata(&video).map_or(0, |m| m.len());
     let tool = job.ai.transcribe_tool.unwrap_or(AiTool::Agy);
-    let model = env_value_in(env, "FLORI_VIDEO_MODEL")
-        .or_else(|| job.ai.model_transcribe.clone())
+    let model = job
+        .ai
+        .model_transcribe
+        .clone()
         .unwrap_or_else(|| default_transcribe_model(tool).to_owned());
     let instructions = Prompt::load(env, PromptName::VideoTranscribe)?.instructions();
     let cache_dir = env_value_in(env, "FLORI_CACHE_DIR").map(PathBuf::from);

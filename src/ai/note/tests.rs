@@ -92,9 +92,12 @@ async fn a_paper_without_figures_sends_no_images() {
             &[],
             &[],
         );
-        // Converted before figures.json existed: a captioned image of original.md is not sent.
+        // An empty figures.json sends no images even when original.md has a captioned image.
         let original = "# Mixtral\n\n![](assets/moe.png)\n\nFigure 1: Mixture of experts.\n";
-        let files = [("original", "original.md", original)];
+        let files = [
+            ("original", "original.md", original),
+            ("figures", "figures.json", "[]"),
+        ];
         let dir = fx.step(2, StepName::ArxivConvert, None, &files, &["moe.png"], &[]);
         real_images(&dir, &["moe.png"], "png");
         let (out, result) = run_note(&fx, "03-note").await;
@@ -730,6 +733,17 @@ async fn a_broken_figures_file_fails_the_note() {
         ("original", "original.md", "# Paper\n"),
         ("figures", "figures.json", "[{\"label\": 1}]"),
     ];
+    fx.step(2, StepName::ArxivConvert, None, &files, &[], &[]);
+    let failure = run_note(&fx, "03-note").await.1.unwrap_err();
+    assert_eq!(failure.exit, StepExit::Permanent);
+    assert!(fx.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_missing_figures_manifest_entry_fails_the_note() {
+    let fx = Fixture::new(Pipeline::Arxiv, AiTool::Claude);
+    fx.step(1, StepName::ArxivFetch, Some("Paper"), &[], &[], &[]);
+    let files = [("original", "original.md", "# Paper\n")];
     fx.step(2, StepName::ArxivConvert, None, &files, &[], &[]);
     let failure = run_note(&fx, "03-note").await.1.unwrap_err();
     assert_eq!(failure.exit, StepExit::Permanent);

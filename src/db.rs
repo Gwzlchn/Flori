@@ -142,16 +142,37 @@ pub async fn delete_domain(db: &SqlitePool, id: i64) -> sqlx::Result<Result<(), 
     delete_unused(db, "domains", guard, id).await
 }
 
-const COLUMNS: &str = "id, domain_id, name, feed_url, created";
+const COLUMNS: &str =
+    "id, domain_id, name, feed_url, feed_auto, feed_translate, feed_checked, feed_error, created";
+pub const FEED_BASELINE_MAX: usize = 200;
 
-type CollectionRow = (i64, i64, String, Option<String>, String);
+type CollectionRow = (
+    i64,
+    i64,
+    String,
+    Option<String>,
+    i64,
+    TranslateMode,
+    Option<String>,
+    Option<String>,
+    String,
+);
 
 /// `feed_url` is stored in normal form, so parsing it again recovers the kind.
-fn collection((id, domain_id, name, feed_url, created): CollectionRow) -> Collection {
+fn collection(
+    (id, domain_id, name, feed_url, feed_auto, feed_translate, feed_checked, feed_error, created): CollectionRow,
+) -> Collection {
     let feed = feed_url
         .as_deref()
         .and_then(parse_feed)
-        .map(|(kind, url)| Feed { kind, url });
+        .map(|(kind, url)| Feed {
+            kind,
+            url,
+            auto: feed_auto != 0,
+            translate: feed_translate,
+            last_checked: feed_checked,
+            last_error: feed_error,
+        });
     Collection {
         id,
         domain_id,
@@ -159,6 +180,30 @@ fn collection((id, domain_id, name, feed_url, created): CollectionRow) -> Collec
         feed,
         created,
     }
+}
+
+/// Deduplicates `items` keeping first occurrence, capped at `FEED_BASELINE_MAX`.
+pub fn dedupe_baseline(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for id in items {
+        if seen.insert(id.clone()) {
+            out.push(id);
+            if out.len() >= FEED_BASELINE_MAX {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Prepends `new_ids` ahead of `existing`, deduplicated and capped at `FEED_BASELINE_MAX`.
+pub fn merge_baseline(existing: &[String], new_ids: &[String]) -> Vec<String> {
+    dedupe_baseline(new_ids.iter().chain(existing.iter()).cloned())
+}
+
+fn parse_baseline(raw: Option<String>) -> Option<Vec<String>> {
+    raw.and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
 }
 
 pub async fn list_collections(db: &SqlitePool) -> sqlx::Result<Vec<Collection>> {
@@ -219,14 +264,168 @@ pub async fn set_feed(
     db: &SqlitePool,
     id: i64,
     feed_url: Option<&str>,
+    auto: Option<bool>,
+    translate: Option<TranslateMode>,
 ) -> sqlx::Result<Result<Collection, ApiError>> {
-    let sql = format!("UPDATE collections SET feed_url = ? WHERE id = ? RETURNING {COLUMNS}");
-    let row: Option<CollectionRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .bind(feed_url)
-        .bind(id)
-        .fetch_optional(db)
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let current: Option<(Option<String>, i64, TranslateMode)> =
+        sqlx::query_as("SELECT feed_url, feed_auto, feed_translate FROM collections WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((cur_url, cur_auto, cur_translate)) = current else {
+        return Ok(Err(not_found("collection")));
+    };
+    let row: CollectionRow = match feed_url {
+        None => {
+            let sql = format!(
+                "UPDATE collections SET feed_url = NULL, feed_auto = 0, feed_translate = 'auto', \
+                 feed_checked = NULL, feed_error = NULL, feed_baseline = NULL \
+                 WHERE id = ? RETURNING {COLUMNS}"
+            );
+            sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?
+        }
+        Some(url) => {
+            let next_auto = i64::from(auto.unwrap_or(cur_auto != 0));
+            let next_translate = translate.unwrap_or(cur_translate);
+            let url_changed = cur_url.as_deref() != Some(url);
+            let sql = if url_changed {
+                format!(
+                    "UPDATE collections SET feed_url = ?, feed_auto = ?, feed_translate = ?, \
+                     feed_checked = NULL, feed_error = NULL, feed_baseline = NULL \
+                     WHERE id = ? RETURNING {COLUMNS}"
+                )
+            } else {
+                format!(
+                    "UPDATE collections SET feed_url = ?, feed_auto = ?, feed_translate = ? \
+                     WHERE id = ? RETURNING {COLUMNS}"
+                )
+            };
+            sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .bind(url)
+                .bind(next_auto)
+                .bind(next_translate)
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?
+        }
+    };
+    tx.commit().await?;
+    Ok(Ok(collection(row)))
+}
+
+pub async fn get_feed_baseline(db: &SqlitePool, id: i64) -> sqlx::Result<Option<Vec<String>>> {
+    let raw: Option<Option<String>> =
+        sqlx::query_scalar("SELECT feed_baseline FROM collections WHERE id = ?")
+            .bind(id)
+            .fetch_optional(db)
+            .await?;
+    Ok(raw.and_then(parse_baseline))
+}
+
+pub async fn record_feed_error(
+    db: &SqlitePool,
+    id: i64,
+    expected_url: &str,
+    checked: &str,
+    error: &str,
+) -> sqlx::Result<bool> {
+    let done = sqlx::query(
+        "UPDATE collections SET feed_checked = ?, feed_error = ? WHERE id = ? AND feed_url = ?",
+    )
+    .bind(checked)
+    .bind(error)
+    .bind(id)
+    .bind(expected_url)
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+pub async fn record_feed_ok(
+    db: &SqlitePool,
+    id: i64,
+    expected_url: &str,
+    checked: &str,
+    baseline: Option<&[String]>,
+) -> sqlx::Result<bool> {
+    let done = match baseline {
+        Some(ids) => {
+            let capped = dedupe_baseline(ids.iter().cloned());
+            let json =
+                serde_json::to_string(&capped).map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+            sqlx::query(
+                "UPDATE collections SET feed_checked = ?, feed_error = NULL, feed_baseline = ? \
+                 WHERE id = ? AND feed_url = ?",
+            )
+            .bind(checked)
+            .bind(json)
+            .bind(id)
+            .bind(expected_url)
+            .execute(db)
+            .await?
+        }
+        None => {
+            sqlx::query(
+                "UPDATE collections SET feed_checked = ?, feed_error = NULL \
+                 WHERE id = ? AND feed_url = ?",
+            )
+            .bind(checked)
+            .bind(id)
+            .bind(expected_url)
+            .execute(db)
+            .await?
+        }
+    };
+    Ok(done.rows_affected() == 1)
+}
+
+#[derive(sqlx::FromRow)]
+struct AutoCollectionRow {
+    id: i64,
+    domain_id: i64,
+    name: String,
+    feed_url: Option<String>,
+    feed_auto: i64,
+    feed_translate: TranslateMode,
+    feed_checked: Option<String>,
+    feed_error: Option<String>,
+    created: String,
+    feed_baseline: Option<String>,
+}
+
+pub async fn list_auto_feed_collections(
+    db: &SqlitePool,
+) -> sqlx::Result<Vec<(Collection, Option<Vec<String>>)>> {
+    let sql = format!(
+        "SELECT {COLUMNS}, feed_baseline FROM collections \
+         WHERE feed_url IS NOT NULL AND feed_auto = 1 ORDER BY id"
+    );
+    let rows: Vec<AutoCollectionRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .fetch_all(db)
         .await?;
-    Ok(row.map(collection).ok_or_else(|| not_found("collection")))
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            (
+                collection((
+                    row.id,
+                    row.domain_id,
+                    row.name,
+                    row.feed_url,
+                    row.feed_auto,
+                    row.feed_translate,
+                    row.feed_checked,
+                    row.feed_error,
+                    row.created,
+                )),
+                parse_baseline(row.feed_baseline),
+            )
+        })
+        .collect())
 }
 
 /// The current step is the first one running, failed or canceled; `current_exit_code` is its

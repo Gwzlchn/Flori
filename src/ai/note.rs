@@ -82,7 +82,8 @@ pub(crate) async fn note_with(job_dir: &Path, out_dir: &Path, env: &Env) -> Step
                 StepName::ArxivConvert,
                 "original",
             )?)?;
-            let figures = paper_figures(&dir, &converted)?;
+            let figures_path = pipeline::step_file(job_dir, StepName::ArxivConvert, "figures")?;
+            let figures = paper_figures(&dir, &converted, &figures_path)?;
             (
                 PromptName::NoteArxiv,
                 StepName::ArxivFetch,
@@ -204,14 +205,14 @@ fn video_frames(sections: &[Section], dir: &Path) -> Vec<Picture> {
 }
 
 /// The images of figures.json in document order, every one with its figure's label and caption.
-/// Only assets arxiv-convert lists are taken, each once. A paper converted before figures.json
-/// existed sends none.
-fn paper_figures(dir: &Path, converted: &Manifest) -> Result<Vec<Picture>, StepFailure> {
-    let Some(file) = converted.files.get("figures") else {
-        return Ok(Vec::new());
-    };
+/// Only assets arxiv-convert lists are taken, each once.
+fn paper_figures(
+    dir: &Path,
+    converted: &Manifest,
+    figures_path: &Path,
+) -> Result<Vec<Picture>, StepFailure> {
     let figures: Vec<Figure> =
-        pipeline::read_json(&dir.join(file)).map_err(|e| StepFailure::permanent(e.to_string()))?;
+        pipeline::read_json(figures_path).map_err(|e| StepFailure::permanent(e.to_string()))?;
     let mut pictures: Vec<(u64, Picture)> = Vec::new();
     for figure in figures {
         let label = [figure.label.trim(), figure.caption.trim()]
