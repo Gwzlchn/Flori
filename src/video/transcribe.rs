@@ -1,4 +1,4 @@
-//! video-transcribe: reads video.mp4 natively via `agy` in <= 8-minute windows (with optional
+//! video-transcribe: reads video.mp4 natively via `agy` in <= 6-minute windows (with optional
 //! downloaded subtitles as reference) and writes semantic transcript.json with headings,
 //! multi-paragraph prose, and planned high-information keyframes.
 
@@ -34,10 +34,14 @@ const DEFAULT_AGY_VIDEO_MODEL: &str = "gemini-helium-high";
 const DEFAULT_CODEX_VIDEO_MODEL: &str = "gpt-6.3-astra";
 const DEFAULT_CLAUDE_VIDEO_MODEL: &str = "claude-sonnet-5-5";
 const MAX_SAMPLED_FRAMES: usize = 16;
-/// 8-minute window: at 1 FPS this is 480 frames, safely under agy's 600-frame window cap.
-const WINDOW_MS: u64 = 480_000;
-/// A trailing sliver shorter than 90s merges into the previous window (max 570s < 600 frames).
+/// 6-minute window: at 1 FPS this is 360 frames, safely under agy's 600-frame window cap.
+const WINDOW_MS: u64 = 360_000;
+/// A trailing sliver shorter than 90s merges into the previous window (max 450s < 600 frames).
 const MERGE_TAIL_MS: u64 = 90_000;
+/// Search radius around a raw window boundary to snap to a subtitle pause.
+const SNAP_TOLERANCE_MS: u64 = 15_000;
+/// Preferred minimum silence gap between adjacent subtitle cues when snapping a cut point.
+const MIN_PAUSE_GAP_MS: u64 = 300;
 const WINDOW_TIMEOUT: Duration = Duration::from_secs(900);
 const MAX_KEYFRAMES_PER_SECTION: usize = 3;
 const VALID_LANGS: &[&str] = &["zh", "en", "ja", "ko", "other"];
@@ -46,8 +50,57 @@ const FEEDBACK_MARKER: &str = "---FLORI-FEEDBACK---";
 const BOUNDARY_DRIFT_MS: u64 = 5_000;
 /// Reference subtitle characters sent per window.
 const MAX_REF_CHARS: usize = 16_000;
-/// `agy` read_file refuses files larger than 100 MB; keep headroom under that cap.
-const MAX_DIRECT_VIDEO_BYTES: u64 = 95_000_000;
+/// Keep direct and sliced video clips safely below agy's 24 MiB inline media cap.
+const MAX_DIRECT_VIDEO_BYTES: u64 = 18_000_000;
+
+const PRIMARY_SLICE_ARGS: &[&str] = &[
+    "-map",
+    "0:v:0",
+    "-map",
+    "0:a:0?",
+    "-vf",
+    "fps=1,scale='min(960,iw)':-2",
+    "-c:v",
+    "libx264",
+    "-preset",
+    "veryfast",
+    "-crf",
+    "28",
+    "-c:a",
+    "aac",
+    "-ac",
+    "1",
+    "-ar",
+    "16000",
+    "-b:a",
+    "32k",
+    "-movflags",
+    "+faststart",
+];
+const TIGHT_SLICE_ARGS: &[&str] = &[
+    "-map",
+    "0:v:0",
+    "-map",
+    "0:a:0?",
+    "-vf",
+    "fps=1,scale='min(768,iw)':-2",
+    "-c:v",
+    "libx264",
+    "-preset",
+    "veryfast",
+    "-crf",
+    "32",
+    "-c:a",
+    "aac",
+    "-ac",
+    "1",
+    "-ar",
+    "16000",
+    "-b:a",
+    "24k",
+    "-movflags",
+    "+faststart",
+];
 
 fn default_transcribe_model(tool: AiTool) -> &'static str {
     match tool {
@@ -76,6 +129,10 @@ pub(crate) async fn transcribe_with(job_dir: &Path, out_dir: &Path, env: &Env) -
         .title
         .clone()
         .unwrap_or_else(|| job.source.id.clone());
+    let uploader = match fetched.meta.get("uploader") {
+        Some(MetaValue::Text(u)) if !u.trim().is_empty() => Some(u.trim()),
+        _ => None,
+    };
     let duration_ms = match fetched.meta.get("duration_ms") {
         Some(MetaValue::Int(ms)) if *ms > 0 => *ms as u64,
         _ => probe_duration_ms(&video).await.unwrap_or(0),
@@ -104,11 +161,13 @@ pub(crate) async fn transcribe_with(job_dir: &Path, out_dir: &Path, env: &Env) -
         fs::create_dir_all(dir)?;
     }
 
-    let windows = plan_windows(duration_ms);
+    let primary_cues = ref_cues.first().map_or(&[][..], |(_, c)| c.as_slice());
+    let windows = plan_windows_with_cues(duration_ms, primary_cues);
     let slice_clips =
         tool == AiTool::Agy && (windows.len() > 1 || video_size > MAX_DIRECT_VIDEO_BYTES);
     let mut all_sections: Vec<TranscriptSection> = Vec::new();
     let mut lang_chars: BTreeMap<String, usize> = BTreeMap::new();
+    let mut all_windows_have_vision = !windows.is_empty();
     for (idx, &(start_ms, end_ms)) in windows.iter().enumerate() {
         let label = format!(
             "window {}/{} [{}-{}]",
@@ -119,12 +178,13 @@ pub(crate) async fn transcribe_with(job_dir: &Path, out_dir: &Path, env: &Env) -
         );
         let offset_ms = if slice_clips { start_ms } else { 0 };
         let ref_text = window_ref_text(&ref_cues, start_ms, end_ms, offset_ms);
-        let output = transcribe_window(
+        let (output, has_vision) = transcribe_window(
             env,
             tool,
             &model,
             &instructions,
             &title,
+            uploader,
             &video,
             video_size,
             start_ms,
@@ -136,6 +196,7 @@ pub(crate) async fn transcribe_with(job_dir: &Path, out_dir: &Path, env: &Env) -
             &label,
         )
         .await?;
+        all_windows_have_vision &= has_vision;
         let chars: usize = output
             .sections
             .iter()
@@ -180,6 +241,7 @@ pub(crate) async fn transcribe_with(job_dir: &Path, out_dir: &Path, env: &Env) -
             "sections".into(),
             MetaValue::Int(transcript.sections.len() as i64),
         ),
+        ("vision".into(), MetaValue::Bool(all_windows_have_vision)),
     ]);
     let manifest = Manifest {
         title: None,
@@ -191,20 +253,66 @@ pub(crate) async fn transcribe_with(job_dir: &Path, out_dir: &Path, env: &Env) -
     Ok(())
 }
 
-/// Splits `[0, duration_ms)` into windows of at most `WINDOW_MS`; merges a short tail (< 90s)
+/// Splits `[0, duration_ms)` into windows of roughly `WINDOW_MS`; merges a short tail (< 90s)
 /// into the preceding window so the last call is never a tiny fragment.
+#[cfg(test)]
 pub(super) fn plan_windows(duration_ms: u64) -> Vec<(u64, u64)> {
+    plan_windows_with_cues(duration_ms, &[])
+}
+
+/// Like [`plan_windows`], snapping each internal boundary within `±SNAP_TOLERANCE_MS` to a pause
+/// between adjacent non-overlapping subtitle cues (preferring the widest gap >= `MIN_PAUSE_GAP_MS`,
+/// otherwise the closest non-overlapping boundary).
+pub(super) fn plan_windows_with_cues(duration_ms: u64, cues: &[Segment]) -> Vec<(u64, u64)> {
     if duration_ms == 0 {
         return vec![(0, WINDOW_MS)];
     }
     let mut windows = Vec::new();
     let mut start = 0;
     while start < duration_ms {
-        let mut end = (start + WINDOW_MS).min(duration_ms);
-        let remaining = duration_ms - end;
-        if remaining > 0 && remaining < MERGE_TAIL_MS {
-            end = duration_ms;
-        }
+        let raw_end = (start + WINDOW_MS).min(duration_ms);
+        let end = if duration_ms - raw_end < MERGE_TAIL_MS {
+            duration_ms
+        } else if !cues.is_empty() {
+            let low = raw_end
+                .saturating_sub(SNAP_TOLERANCE_MS)
+                .max(start + 60_000);
+            let high = (raw_end + SNAP_TOLERANCE_MS).min(duration_ms.saturating_sub(MERGE_TAIL_MS));
+            let mut best_pause: Option<(u64, u64)> = None;
+            let mut best_boundary: Option<(u64, u64)> = None;
+            for pair in cues.windows(2) {
+                let (prev, next) = (&pair[0], &pair[1]);
+                if next.start_ms < prev.end_ms {
+                    continue;
+                }
+                let gap = next.start_ms - prev.end_ms;
+                let mid = prev.end_ms + gap / 2;
+                if mid < low || mid > high {
+                    continue;
+                }
+                let dist = mid.abs_diff(raw_end);
+                if gap >= MIN_PAUSE_GAP_MS {
+                    let take = match best_pause {
+                        None => true,
+                        Some((best_gap, best_mid)) => {
+                            gap > best_gap || (gap == best_gap && dist < best_mid.abs_diff(raw_end))
+                        }
+                    };
+                    if take {
+                        best_pause = Some((gap, mid));
+                    }
+                }
+                if best_boundary.is_none_or(|(best_dist, _)| dist < best_dist) {
+                    best_boundary = Some((dist, mid));
+                }
+            }
+            best_pause
+                .map(|(_, mid)| mid)
+                .or(best_boundary.map(|(_, mid)| mid))
+                .unwrap_or(raw_end)
+        } else {
+            raw_end
+        };
         windows.push((start, end));
         start = end;
     }
@@ -286,6 +394,7 @@ async fn transcribe_window(
     model: &str,
     instructions: &str,
     title: &str,
+    uploader: Option<&str>,
     video: &Path,
     video_size: u64,
     start_ms: u64,
@@ -295,13 +404,16 @@ async fn transcribe_window(
     ref_text: &str,
     cache_dir: Option<&Path>,
     label: &str,
-) -> Result<WindowOutput, StepFailure> {
+) -> Result<(WindowOutput, bool), StepFailure> {
     if tool != AiTool::Agy && ref_text.trim().is_empty() {
         return Err(StepFailure::permanent(format!(
             "{tool} CLI 暂不支持无字幕视频原声直读,请将转写引擎设为 agy"
         )));
     }
     let clip_dur_ms = end_ms.saturating_sub(start_ms);
+    let uploader_line = uploader
+        .map(|u| format!("UP主/作者: {u}\n"))
+        .unwrap_or_default();
     let ref_block = if ref_text.is_empty() {
         String::new()
     } else {
@@ -321,6 +433,10 @@ async fn transcribe_window(
             hash.update(piece.len().to_le_bytes());
             hash.update(piece);
         }
+        if let Some(u) = uploader {
+            hash.update(u.len().to_le_bytes());
+            hash.update(u);
+        }
         let key: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
         dir.join(format!("{key}.json"))
     });
@@ -333,7 +449,12 @@ async fn transcribe_window(
             "video-transcribe {label}: cached {}",
             &name[..name.len().min(12)]
         );
-        return Ok(valid);
+        let has_vision = if tool == AiTool::Agy {
+            video_size > 0
+        } else {
+            valid.sections.iter().any(|s| !s.keyframes.is_empty()) || video_size > 0
+        };
+        return Ok((valid, has_vision));
     }
 
     let _scratch: Option<ClipScratch>;
@@ -350,7 +471,7 @@ async fn transcribe_window(
             media_path = Some(clip_path);
             _scratch = Some(dir);
             payload = format!(
-                "视频标题: {title}\n文件: video.mp4\nStartTime: 0\nEndTime: {clip_dur_ms}\n片段时长: 00:00 - {} (对应全片 {} - {}){ref_block}",
+                "视频标题: {title}\n{uploader_line}文件: video.mp4\nStartTime: 0\nEndTime: {clip_dur_ms}\n片段时长: 00:00 - {} (对应全片 {} - {}){ref_block}",
                 clock(clip_dur_ms),
                 clock(start_ms),
                 clock(end_ms)
@@ -360,7 +481,7 @@ async fn transcribe_window(
             _scratch = None;
             media_path = Some(video.to_path_buf());
             payload = format!(
-                "视频标题: {title}\n文件: video.mp4\nStartTime: {start_ms}\nEndTime: {end_ms}\n时间窗: {} - {}{ref_block}",
+                "视频标题: {title}\n{uploader_line}文件: video.mp4\nStartTime: {start_ms}\nEndTime: {end_ms}\n时间窗: {} - {}{ref_block}",
                 clock(start_ms),
                 clock(end_ms)
             );
@@ -384,12 +505,18 @@ async fn transcribe_window(
         _scratch = Some(dir);
         media_path = None;
         payload = format!(
-            "视频标题: {title}\n转写引擎: {tool}\nStartTime: {start_ms}\nEndTime: {end_ms}\n时间窗: {} - {}{frame_block}{ref_block}",
+            "视频标题: {title}\n{uploader_line}转写引擎: {tool}\nStartTime: {start_ms}\nEndTime: {end_ms}\n时间窗: {} - {}{frame_block}{ref_block}",
             clock(start_ms),
             clock(end_ms)
         );
         (val_start, val_end, val_dur) = (start_ms, end_ms, duration_ms);
     }
+
+    let has_vision = if tool == AiTool::Agy {
+        video_size > 0
+    } else {
+        !sampled_images.is_empty()
+    };
 
     let ask = |feedback: &str| format!("{instructions}\n{feedback}{INPUT_MARKER}\n{payload}");
     let reply = match &media_path {
@@ -444,7 +571,7 @@ async fn transcribe_window(
         fs::write(&tmp, format!("{json}\n"))?;
         fs::rename(&tmp, &path)?;
     }
-    Ok(output)
+    Ok((output, has_vision))
 }
 
 struct ClipScratch(PathBuf);
@@ -476,6 +603,29 @@ async fn slice_window_clip(
     dur_ms: u64,
     out: &Path,
 ) -> Result<(), StepFailure> {
+    let mut bytes = run_ffmpeg_slice(env, video, start_ms, dur_ms, out, PRIMARY_SLICE_ARGS).await?;
+    if bytes > MAX_DIRECT_VIDEO_BYTES {
+        eprintln!(
+            "video-transcribe: sliced clip is {bytes} bytes (> {MAX_DIRECT_VIDEO_BYTES}), retrying with tighter encode"
+        );
+        bytes = run_ffmpeg_slice(env, video, start_ms, dur_ms, out, TIGHT_SLICE_ARGS).await?;
+    }
+    if bytes > MAX_DIRECT_VIDEO_BYTES {
+        return Err(StepFailure::permanent(format!(
+            "sliced clip is {bytes} bytes, still over {MAX_DIRECT_VIDEO_BYTES} byte limit"
+        )));
+    }
+    Ok(())
+}
+
+async fn run_ffmpeg_slice(
+    env: &Env,
+    video: &Path,
+    start_ms: u64,
+    dur_ms: u64,
+    out: &Path,
+    encode_args: &[&str],
+) -> Result<u64, StepFailure> {
     let start_s = format!("{:.3}", start_ms as f64 / 1000.0);
     let dur_s = format!("{:.3}", dur_ms as f64 / 1000.0);
     let path_env =
@@ -486,26 +636,7 @@ async fn slice_window_clip(
         "-nostdin", "-v", "error", "-y", "-ss", &start_s, "-t", &dur_s, "-i",
     ])
     .arg(video)
-    .args([
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a:0?",
-        "-vf",
-        "fps=2,scale='min(1280,iw)':-2",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-crf",
-        "24",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "64k",
-        "-movflags",
-        "+faststart",
-    ])
+    .args(encode_args)
     .arg(out)
     .stdin(Stdio::null())
     .env_clear()
@@ -526,15 +657,9 @@ async fn slice_window_clip(
             stderr.trim()
         )));
     }
-    let bytes = fs::metadata(out)
-        .map_err(|e| StepFailure::retry(format!("stat sliced clip: {e}")))?
-        .len();
-    if bytes > MAX_DIRECT_VIDEO_BYTES {
-        return Err(StepFailure::permanent(format!(
-            "sliced clip is {bytes} bytes, still over {MAX_DIRECT_VIDEO_BYTES} byte limit"
-        )));
-    }
-    Ok(())
+    fs::metadata(out)
+        .map(|m| m.len())
+        .map_err(|e| StepFailure::retry(format!("stat sliced clip: {e}")))
 }
 
 /// Best-effort sampling of evenly-spaced <=768px JPEGs for non-agy CLIs that cannot read mp4.

@@ -741,3 +741,198 @@ fn link_or_copy_uses_regular_file_for_temp_dir_sources() {
     assert!(meta.is_file());
     assert_eq!(fs::read(&dst).unwrap(), b"clip-bytes");
 }
+
+#[test]
+fn is_uuid_validates_strict_canonical_format() {
+    assert!(is_uuid("c6ed0843-51a0-400f-9eef-31f9becc5f93"));
+    assert!(is_uuid("C6ED0843-51A0-400F-9EEF-31F9BECC5F93"));
+    assert!(is_uuid("01234567-89ab-CDEF-0123-456789abcdef"));
+
+    for bad in [
+        "",
+        "../..",
+        "../../../../etc/passwd",
+        "fake-conv",
+        "c6ed0843-51a0-400f-9eef-31f9becc5f9",   // 35 chars
+        "c6ed0843-51a0-400f-9eef-31f9becc5f930", // 37 chars
+        "c6ed084351a0400f9eef31f9becc5f93",      // missing hyphens
+        "c6ed0843_51a0_400f_9eef_31f9becc5f93",  // wrong separators
+        "c6ed0843-51a04-00f-9eef-31f9becc5f93",  // shifted hyphen
+        "c6ed0843-51a0-400f-9eef-31f9becc5f9g",  // non-hex char
+        " c6ed0843-51a0-400f-9eef-31f9becc5f93", // leading space
+        "c6ed0843-51a0-400f-9eef-31f9becc5f93\n",
+        "c6ed0843-51a0-400f-9eef-31f9becc5f9é", // 37 bytes, non-ASCII
+        "c6ed0843-51a0-400f-9eef-31f9becc5f__", // 36 bytes, underscores
+    ] {
+        assert!(!is_uuid(bad), "expected reject for {bad:?}");
+    }
+}
+
+#[test]
+fn extract_agy_conversation_id_handles_top_level_and_nested_and_skips_invalid() {
+    let cid1 = "c6ed0843-51a0-400f-9eef-31f9becc5f93";
+    let cid2 = "1fdc6d93-09f8-459a-9aee-2a88e3081020";
+
+    // Top-level conversation_id on init event.
+    let top_stdout = format!(
+        "not json\n{{\"event\":\"init\",\"conversation_id\":\"{cid1}\"}}\n\
+         {{\"event\":\"result\",\"result\":{{\"conversation_id\":\"{cid2}\"}}}}\n"
+    );
+    assert_eq!(
+        extract_agy_conversation_id(&top_stdout).as_deref(),
+        Some(cid1)
+    );
+
+    // Invalid top-level values are skipped in favor of valid result.conversation_id.
+    let nested_stdout = format!(
+        "{{\"event\":\"init\",\"conversation_id\":\"../..\"}}\n\
+         {{\"event\":\"init\",\"conversation_id\":12345}}\n\
+         {{\"event\":\"result\",\"conversation_id\":\"fake-conv\",\"result\":{{\"conversation_id\":\"{cid2}\"}}}}\n"
+    );
+    assert_eq!(
+        extract_agy_conversation_id(&nested_stdout).as_deref(),
+        Some(cid2)
+    );
+
+    // No valid UUID anywhere returns None.
+    let none_stdout = "{\"event\":\"init\",\"conversation_id\":\"../..\"}\n\
+                       {\"event\":\"result\",\"result\":{\"conversation_id\":\"bad\"}}\n";
+    assert_eq!(extract_agy_conversation_id(none_stdout), None);
+}
+
+#[test]
+fn agy_video_delta_computes_prompt_growth_and_read_file_count() {
+    // Fewer than 2 completed agent_response events with usage -> None.
+    let one_resp = concat!(
+        r#"{"event":"step_update","step_update":{"state":"RUNNING","step_type":"agent_response","usage":{"input_tokens":100,"cache_read_tokens":0}}}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","usage":{"input_tokens":20000,"cache_read_tokens":0}}}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response"}}"#,
+        "\n",
+    );
+    assert_eq!(agy_video_delta(one_resp), None);
+
+    // Low delta (< 1500) with 3 read_file calls (ignoring RUNNING and other tools).
+    let low_delta = concat!(
+        r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","usage":{"input_tokens":20240,"cache_read_tokens":0}}}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"state":"RUNNING","step_type":"tool","tool_name":"read_file"}}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"read_file"}}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"run_command"}}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","usage":{"input_tokens":2583,"cache_read_tokens":18185}}}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"read_file"}}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","usage":{"input_tokens":2635,"cache_read_tokens":18721}}}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"read_file"}}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","usage":{"input_tokens":2324,"cache_read_tokens":19309}}}"#,
+        "\n",
+    );
+    assert_eq!(agy_video_delta(low_delta), Some((1_393, 3)));
+
+    // High delta (>= 1500) with 1 read_file call.
+    let high_delta = concat!(
+        "not json\n",
+        r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","usage":{"input_tokens":19169}}}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"read_file"}}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","usage":{"input_tokens":40918,"cache_read_tokens":19170}}}"#,
+        "\n",
+    );
+    assert_eq!(agy_video_delta(high_delta), Some((40_919, 1)));
+
+    // Decreasing prompt size saturates delta to 0.
+    let shrinking = concat!(
+        r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","usage":{"input_tokens":5000}}}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","usage":{"input_tokens":4000}}}"#,
+        "\n",
+    );
+    assert_eq!(agy_video_delta(shrinking), Some((0, 0)));
+}
+
+#[tokio::test]
+async fn complete_video_cleans_temp_media_and_preserves_transcript() {
+    let cid = "c6c65483-249e-4a1b-a3c1-150f10b41383";
+    let home = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+
+    let brain_dir = home.path().join(".gemini/antigravity-cli/brain").join(cid);
+    let media_dir = brain_dir.join(".tempmediaStorage");
+    let transcript = brain_dir.join(".system_generated/logs/transcript.jsonl");
+    fs::create_dir_all(&media_dir).unwrap();
+    fs::write(media_dir.join("media_test.mp4"), b"cached-media").unwrap();
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    fs::write(&transcript, "{\"event\":\"kept\"}\n").unwrap();
+
+    let fake_agy = bin.path().join("agy");
+    let script = format!(
+        "#!/bin/sh\n\
+         cat >/dev/null\n\
+         printf '%s\\n' '{{\"event\":\"init\",\"conversation_id\":\"{cid}\"}}'\n\
+         printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"state\":\"DONE\",\"step_type\":\"agent_response\",\"usage\":{{\"input_tokens\":19000,\"cache_read_tokens\":0}}}}}}'\n\
+         printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"state\":\"DONE\",\"step_type\":\"tool\",\"tool_name\":\"read_file\"}}}}'\n\
+         printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"state\":\"DONE\",\"step_type\":\"agent_response\",\"usage\":{{\"input_tokens\":40000,\"cache_read_tokens\":19000}}}}}}'\n\
+         printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"{cid}\",\"status\":\"SUCCESS\",\"response\":\"ok\"}}}}'\n"
+    );
+    fs::write(&fake_agy, script).unwrap();
+    let mut perms = fs::metadata(&fake_agy).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_agy, perms).unwrap();
+
+    let video = work.path().join("video.mp4");
+    fs::write(&video, b"mp4").unwrap();
+    let mut path = OsString::from(bin.path());
+    path.push(":/usr/bin:/bin");
+    let env = vec![
+        ("PATH".into(), path),
+        ("HOME".into(), home.path().into()),
+        ("TMPDIR".into(), home.path().into()),
+    ];
+
+    let reply = complete_video(&env, "gemini-helium-high", "prompt", &video, 20 * SECOND)
+        .await
+        .unwrap();
+    assert_eq!(reply, "ok");
+    assert!(!media_dir.exists(), ".tempmediaStorage should be removed");
+    assert_eq!(
+        fs::read_to_string(&transcript).unwrap(),
+        "{\"event\":\"kept\"}\n"
+    );
+
+    // Failed agy run (exit 1) still cleans up .tempmediaStorage.
+    fs::create_dir_all(&media_dir).unwrap();
+    fs::write(media_dir.join("media_fail.mp4"), b"cached-media-2").unwrap();
+    let fail_script = format!(
+        "#!/bin/sh\n\
+         cat >/dev/null\n\
+         printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"{cid}\",\"status\":\"ERROR\",\"error\":\"internal model error\"}}}}'\n\
+         exit 1\n"
+    );
+    fs::write(&fake_agy, fail_script).unwrap();
+    let err = complete_video(&env, "gemini-helium-high", "prompt", &video, 20 * SECOND)
+        .await
+        .unwrap_err();
+    assert_eq!(err.exit, StepExit::Permanent);
+    assert!(
+        !media_dir.exists(),
+        ".tempmediaStorage should be removed on failed agy run"
+    );
+    assert_eq!(
+        fs::read_to_string(&transcript).unwrap(),
+        "{\"event\":\"kept\"}\n"
+    );
+
+    // Missing HOME or invalid cid does not panic or touch anything.
+    cleanup_agy_temp_media(&[], &format!("{{\"conversation_id\":\"{cid}\"}}"));
+    cleanup_agy_temp_media(&env, "{\"conversation_id\":\"../..\"}");
+    cleanup_agy_temp_media(&env, &format!("{{\"conversation_id\":\"{cid}\"}}"));
+}

@@ -551,13 +551,62 @@ fn fallback_keeps_at_most_one_frame_per_semantic_section() {
 
 #[test]
 fn windows_split_at_eight_minutes_and_merge_short_tail() {
-    assert_eq!(plan_windows(0), [(0, 480_000)]);
+    assert_eq!(plan_windows(0), [(0, 360_000)]);
     assert_eq!(plan_windows(300_000), [(0, 300_000)]);
-    assert_eq!(plan_windows(540_000), [(0, 540_000)]);
-    assert_eq!(plan_windows(600_000), [(0, 480_000), (480_000, 600_000)]);
+    assert_eq!(plan_windows(449_999), [(0, 449_999)]);
+    assert_eq!(plan_windows(450_000), [(0, 360_000), (360_000, 450_000)]);
+    assert_eq!(plan_windows(600_000), [(0, 360_000), (360_000, 600_000)]);
+    assert_eq!(plan_windows(800_000), [(0, 360_000), (360_000, 800_000)]);
     assert_eq!(
-        plan_windows(1_000_000),
-        [(0, 480_000), (480_000, 1_000_000)]
+        plan_windows(900_000),
+        [(0, 360_000), (360_000, 720_000), (720_000, 900_000)]
+    );
+}
+
+#[test]
+fn plan_windows_with_cues_snaps_to_largest_pause_within_tolerance() {
+    let cues = [
+        segment(350_000, 351_800, "a"),
+        segment(352_200, 359_900, "b"), // 400ms pause, mid 352_000
+        segment(360_100, 367_550, "c"), // 200ms gap, mid 360_000
+        segment(368_450, 377_500, "d"), // 900ms pause, mid 368_000 (widest in +-15s)
+        segment(382_500, 385_000, "e"), // 5000ms pause, mid 380_000 (outside +-15s)
+    ];
+    assert_eq!(
+        plan_windows_with_cues(900_000, &cues),
+        [(0, 368_000), (368_000, 728_000), (728_000, 900_000)]
+    );
+
+    // Equal-width pauses (>= 300ms) break ties by distance to raw_end.
+    let tied = [
+        segment(349_000, 350_000, "a"),
+        segment(350_600, 363_000, "b"), // 600ms pause, mid 350_300 (dist 9_700)
+        segment(363_600, 365_000, "c"), // 600ms pause, mid 363_300 (dist 3_300)
+    ];
+    assert_eq!(
+        plan_windows_with_cues(600_000, &tied),
+        [(0, 363_300), (363_300, 600_000)]
+    );
+
+    // When all gaps are < 300ms, pick the closest non-overlapping boundary.
+    let tight = [
+        segment(354_000, 355_000, "a"),
+        segment(355_100, 361_000, "b"), // mid 355_050 (dist 4_950)
+        segment(361_200, 363_000, "c"), // mid 361_100 (dist 1_100)
+    ];
+    assert_eq!(
+        plan_windows_with_cues(600_000, &tight),
+        [(0, 361_100), (361_100, 600_000)]
+    );
+
+    // Overlapping cues are ignored, falling back to raw_end.
+    let overlapping = [
+        segment(358_000, 362_000, "a"),
+        segment(360_000, 364_000, "b"),
+    ];
+    assert_eq!(
+        plan_windows_with_cues(600_000, &overlapping),
+        [(0, 360_000), (360_000, 600_000)]
     );
 }
 
@@ -1292,6 +1341,7 @@ async fn agy_transcribe_uses_reference_subs_and_caches_and_keeps_manual_zh() {
     assert_eq!(manifest.meta["origin"], text("ai+subtitle"));
     assert_eq!(manifest.meta["language"], text("en"));
     assert_eq!(manifest.meta["windows"], MetaValue::Int(1));
+    assert_eq!(manifest.meta["vision"], MetaValue::Bool(true));
     assert_eq!(manifest.files["subtitle_zh"], "subtitle_zh.srt");
     let transcript: Transcript = read_json(&out.join(TRANSCRIPT_JSON)).unwrap();
     assert_eq!(transcript.sections.len(), 1);
@@ -1304,8 +1354,76 @@ async fn agy_transcribe_uses_reference_subs_and_caches_and_keeps_manual_zh() {
     let out2 = job.path().join("steps/02-video-transcribe-2.tmp");
     fs::create_dir(&out2).unwrap();
     transcribe_with(job.path(), &out2, &env).await.unwrap();
+    let manifest2 = pipeline::read_manifest(&out2).unwrap();
+    assert_eq!(manifest2.meta["vision"], MetaValue::Bool(true));
     let log_after = fs::read_to_string(home.path().join("fake-ai.log")).unwrap();
     assert_eq!(log_after.lines().count(), 1);
+}
+
+#[tokio::test]
+async fn transcribe_injects_uploader_into_prompt_and_cache_key() {
+    let fake_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake");
+    let home = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let path_env = format!("{}:/usr/bin:/bin", fake_dir.display());
+    let env = vec![
+        ("PATH".into(), path_env.into()),
+        ("HOME".into(), home.path().into()),
+        ("TMPDIR".into(), home.path().into()),
+        ("FLORI_CACHE_DIR".into(), cache.path().into()),
+    ];
+    let sub = "1\n00:00:01,000 --> 00:00:02,000\nFAKE_VIDEO_TRANSCRIPT\n";
+
+    let job = fetched_job(
+        "zh",
+        &[("subtitle", "subtitle.srt", sub)],
+        &[("uploader", "PAKEN财经说")],
+    );
+    let out = job.path().join("steps/02-video-transcribe.tmp");
+    fs::create_dir(&out).unwrap();
+    transcribe_with(job.path(), &out, &env).await.unwrap();
+    let manifest = pipeline::read_manifest(&out).unwrap();
+    assert_eq!(manifest.meta["vision"], MetaValue::Bool(true));
+
+    // A different uploader misses cache and updates the prompt line.
+    let job2 = fetched_job(
+        "zh",
+        &[("subtitle", "subtitle.srt", sub)],
+        &[("uploader", "另一个UP主")],
+    );
+    let out2 = job2.path().join("steps/02-video-transcribe.tmp");
+    fs::create_dir(&out2).unwrap();
+    transcribe_with(job2.path(), &out2, &env).await.unwrap();
+
+    // Blank uploader is omitted from the prompt.
+    let job3 = fetched_job(
+        "zh",
+        &[("subtitle", "subtitle.srt", sub)],
+        &[("uploader", "   ")],
+    );
+    let out3 = job3.path().join("steps/02-video-transcribe.tmp");
+    fs::create_dir(&out3).unwrap();
+    transcribe_with(job3.path(), &out3, &env).await.unwrap();
+
+    let log = fs::read_to_string(home.path().join("fake-ai.log")).unwrap();
+    let calls: Vec<serde_json::Value> = log
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(calls.len(), 3, "{log}");
+    assert!(
+        calls[0]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("视频标题: BVlocal\nUP主/作者: PAKEN财经说\n")
+    );
+    assert!(
+        calls[1]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("视频标题: BVlocal\nUP主/作者: 另一个UP主\n")
+    );
+    assert!(!calls[2]["prompt"].as_str().unwrap().contains("UP主/作者:"));
 }
 
 #[tokio::test]
@@ -1416,7 +1534,7 @@ async fn multi_window_transcribe_slices_clips_and_shifts_timestamps() {
     ];
 
     let sub = "1\n00:00:01,000 --> 00:00:02,000\nFAKE_VIDEO_TRANSCRIPT\n\n\
-        2\n00:08:01,000 --> 00:08:02,000\nFAKE_VIDEO_TRANSCRIPT\n";
+        2\n00:06:01,000 --> 00:06:02,000\nFAKE_VIDEO_TRANSCRIPT\n";
     let job = fetched_job("zh", &[("subtitle", "subtitle.srt", sub)], &[]);
     let fetch_dir = job.path().join("steps/01-video-fetch");
     let mut fetch_manifest = pipeline::read_manifest(&fetch_dir).unwrap();
@@ -1429,17 +1547,170 @@ async fn multi_window_transcribe_slices_clips_and_shifts_timestamps() {
     fs::create_dir(&out).unwrap();
     transcribe_with(job.path(), &out, &env).await.unwrap();
 
+    let manifest = pipeline::read_manifest(&out).unwrap();
+    assert_eq!(manifest.meta["vision"], MetaValue::Bool(true));
+
     let calls = fs::read_to_string(&log).unwrap();
     let lines: Vec<&str> = calls.lines().collect();
     assert_eq!(lines.len(), 2, "{calls}");
-    assert!(lines[0].contains("-ss 0.000 -t 480.000"), "{}", lines[0]);
-    assert!(lines[1].contains("-ss 480.000 -t 120.000"), "{}", lines[1]);
+    assert!(lines[0].contains("-ss 0.000 -t 360.000"), "{}", lines[0]);
+    assert!(lines[1].contains("-ss 360.000 -t 240.000"), "{}", lines[1]);
+    for line in &lines {
+        for flag in [
+            "fps=1,scale='min(960,iw)':-2",
+            "-c:v libx264",
+            "-preset veryfast",
+            "-crf 28",
+            "-c:a aac",
+            "-ac 1",
+            "-ar 16000",
+            "-b:a 32k",
+            "-movflags +faststart",
+        ] {
+            assert!(line.contains(flag), "missing {flag} in: {line}");
+        }
+    }
 
     let transcript: Transcript = read_json(&out.join(TRANSCRIPT_JSON)).unwrap();
     assert_eq!(transcript.sections.len(), 2);
     assert_eq!(transcript.sections[0].start_ms, 0);
-    assert_eq!(transcript.sections[1].start_ms, 480_000);
-    assert_eq!(transcript.sections[1].keyframes[0].ms, 481_000);
+    assert_eq!(transcript.sections[1].start_ms, 360_000);
+    assert_eq!(transcript.sections[1].keyframes[0].ms, 361_000);
+}
+
+#[tokio::test]
+async fn slice_window_clip_retries_with_tighter_encode_when_oversized() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fake_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake");
+    let bin = tempfile::tempdir().unwrap();
+    let ffmpeg = bin.path().join("ffmpeg");
+    let log = bin.path().join("ffmpeg.log");
+    fs::write(
+        &ffmpeg,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> {log}\nfor last; do :; done\nif [ \"$(wc -l < {log})\" -eq 1 ]; then\n  truncate -s 18000001 \"$last\"\nelse\n  printf 'clip' > \"$last\"\nfi\n",
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ffmpeg, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let home = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let path_env = format!(
+        "{}:{}:/usr/bin:/bin",
+        bin.path().display(),
+        fake_dir.display()
+    );
+    let env = vec![
+        ("PATH".into(), path_env.into()),
+        ("HOME".into(), home.path().into()),
+        ("TMPDIR".into(), home.path().into()),
+        ("FLORI_CACHE_DIR".into(), cache.path().into()),
+    ];
+
+    let sub = "1\n00:00:01,000 --> 00:00:02,000\nFAKE_VIDEO_TRANSCRIPT\n";
+    let job = fetched_job("zh", &[("subtitle", "subtitle.srt", sub)], &[]);
+    // Make source file > 18 MB (sparse) so single-window agy triggers slice_window_clip.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(job.path().join("steps/01-video-fetch").join(VIDEO_FILE))
+        .unwrap()
+        .set_len(18_000_001)
+        .unwrap();
+    let out = job.path().join("steps/02-video-transcribe.tmp");
+    fs::create_dir(&out).unwrap();
+    transcribe_with(job.path(), &out, &env).await.unwrap();
+
+    let calls = fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = calls.lines().collect();
+    assert_eq!(lines.len(), 2, "{calls}");
+    assert!(
+        lines[0].contains("fps=1,scale='min(960,iw)':-2"),
+        "{}",
+        lines[0]
+    );
+    assert!(lines[0].contains("-crf 28"), "{}", lines[0]);
+    assert!(lines[0].contains("-b:a 32k"), "{}", lines[0]);
+    assert!(
+        lines[1].contains("fps=1,scale='min(768,iw)':-2"),
+        "{}",
+        lines[1]
+    );
+    assert!(lines[1].contains("-c:v libx264"), "{}", lines[1]);
+    assert!(lines[1].contains("-crf 32"), "{}", lines[1]);
+    assert!(lines[1].contains("-b:a 24k"), "{}", lines[1]);
+}
+
+#[tokio::test]
+async fn frames_skip_fallback_scan_only_when_vision_is_true() {
+    let run_case = |vision: Option<bool>| async move {
+        let job = tempfile::tempdir().unwrap();
+        fs::write(
+            job.path().join("job.json"),
+            job_json("bilibili", "BVframes"),
+        )
+        .unwrap();
+        let fetch = job.path().join("steps/01-video-fetch");
+        fs::create_dir_all(&fetch).unwrap();
+        fs::copy(fixture("local-video.mp4"), fetch.join(VIDEO_FILE)).unwrap();
+        let mut fetch_manifest = Manifest::default();
+        fetch_manifest
+            .files
+            .insert("video".into(), VIDEO_FILE.into());
+        fetch_manifest
+            .meta
+            .insert("duration_ms".into(), MetaValue::Int(3_000));
+        write_manifest(&fetch, &fetch_manifest).unwrap();
+
+        let transcribe = job.path().join("steps/02-video-transcribe");
+        fs::create_dir_all(&transcribe).unwrap();
+        let transcript = Transcript {
+            language: Some("zh".into()),
+            sections: vec![TranscriptSection {
+                start_ms: 0,
+                heading: "纯口播段落".into(),
+                paragraphs: vec!["没有规划关键帧的内容。".into()],
+                keyframes: vec![],
+            }],
+        };
+        pipeline::write_json(&transcribe.join(TRANSCRIPT_JSON), &transcript).unwrap();
+        let mut transcribe_manifest = Manifest::default();
+        transcribe_manifest
+            .files
+            .insert("transcript_json".into(), TRANSCRIPT_JSON.into());
+        if let Some(v) = vision {
+            transcribe_manifest
+                .meta
+                .insert("vision".into(), MetaValue::Bool(v));
+        }
+        write_manifest(&transcribe, &transcribe_manifest).unwrap();
+
+        let out = job.path().join("steps/03-video-frames.tmp");
+        fs::create_dir(&out).unwrap();
+        frames(job.path(), &out).await.unwrap();
+        pipeline::read_manifest(&out).unwrap()
+    };
+
+    let with_vision = run_case(Some(true)).await;
+    assert!(
+        with_vision.assets.is_empty(),
+        "expected no fallback assets when vision=true, got {:?}",
+        with_vision.assets
+    );
+
+    let without_vision = run_case(Some(false)).await;
+    assert!(
+        !without_vision.assets.is_empty(),
+        "expected fallback scan assets when vision=false"
+    );
+
+    let missing_vision = run_case(None).await;
+    assert!(
+        !missing_vision.assets.is_empty(),
+        "expected fallback scan assets when vision is missing"
+    );
 }
 
 #[tokio::test]
@@ -1506,6 +1777,7 @@ async fn codex_transcribe_refines_reference_subs_and_rejects_missing_subs() {
     assert_eq!(manifest.meta["tool"], text("codex"));
     assert_eq!(manifest.meta["origin"], text("ai+subtitle"));
     assert_eq!(manifest.meta["model"], text("gpt-6.3-astra"));
+    assert_eq!(manifest.meta["vision"], MetaValue::Bool(true));
     let transcript: Transcript = read_json(&out.join(TRANSCRIPT_JSON)).unwrap();
     assert_eq!(transcript.sections[0].heading, "字幕校对节");
 }

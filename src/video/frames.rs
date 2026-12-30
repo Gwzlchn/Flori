@@ -1,7 +1,7 @@
 //! video-frames: extracts the high-information keyframes planned by video-transcribe (refining
 //! each timestamp in +-400ms to skip flat transitions and deduplicating via pHash+SSIM), falls
-//! back to scene-cut scanning if the model picked none, and renders sections.json and
-//! transcript.md.
+//! back to scene-cut scanning only when the model picked none without complete vision, and renders
+//! sections.json and transcript.md.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -41,6 +41,8 @@ pub async fn frames(job_dir: &Path, out_dir: &Path) -> StepResult {
         Some(MetaValue::Int(ms)) if *ms > 0 => Some(*ms as u64),
         _ => None,
     };
+    let (_, transcribed) = prior_step(job_dir, StepName::VideoTranscribe)?;
+    let vision_complete = transcribed.meta.get("vision") == Some(&MetaValue::Bool(true));
     let transcript_json = step_file(job_dir, StepName::VideoTranscribe, "transcript_json")?;
     let transcript: Transcript = read_json(&transcript_json)?;
 
@@ -81,8 +83,8 @@ pub async fn frames(job_dir: &Path, out_dir: &Path) -> StepResult {
         });
     }
 
-    // Fallback when the model returned no usable keyframes across the entire video.
-    if asset_names.is_empty() && !sections.is_empty() {
+    // Fallback when the model returned no usable keyframes and vision was not confirmed complete.
+    if asset_names.is_empty() && !sections.is_empty() && !vision_complete {
         eprintln!("video-frames: no planned keyframes extracted, falling back to scene scan");
         let candidates = scan(&video).await?;
         let starts: Vec<u64> = sections.iter().map(|s| s.start_ms).collect();
@@ -98,6 +100,8 @@ pub async fn frames(job_dir: &Path, out_dir: &Path) -> StepResult {
                 });
             }
         }
+    } else if asset_names.is_empty() && !sections.is_empty() {
+        eprintln!("video-frames: vision complete with 0 planned keyframes, skipping fallback scan");
     }
 
     write_json(&out_dir.join("sections.json"), &sections)?;

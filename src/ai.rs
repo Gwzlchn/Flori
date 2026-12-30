@@ -21,7 +21,7 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
@@ -270,6 +270,14 @@ async fn complete_media(
         ),
         None => eprintln!("{name} {outcome} after {}s", started.elapsed().as_secs()),
     }
+    if tool == AiTool::Agy
+        && let Ok(r) = &run
+    {
+        if video.is_some() {
+            log_agy_video_delta(&r.stdout);
+        }
+        cleanup_agy_temp_media(env, &r.stdout);
+    }
     result
 }
 
@@ -378,6 +386,130 @@ fn agy_result(status: ExitStatus, stdout: &str, stderr: &str) -> Result<String, 
         }
     };
     Err(classify("agy", status, &format!("{detail} {stderr}")))
+}
+
+const AGY_VIDEO_MIN_DELTA_TOKENS: u64 = 1_500;
+
+/// Strict canonical UUID check (8-4-4-4-12 ASCII hex digits), rejecting traversal or noise.
+fn is_uuid(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// Scans `agy` NDJSON stdout for the first valid UUID `conversation_id` at top level or under
+/// `result.conversation_id`.
+fn extract_agy_conversation_id(stdout: &str) -> Option<String> {
+    for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(ev) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let top = ev.get("conversation_id").and_then(Value::as_str);
+        let nested = ev
+            .get("result")
+            .and_then(|r| r.get("conversation_id"))
+            .and_then(Value::as_str);
+        for candidate in [top, nested].into_iter().flatten() {
+            if is_uuid(candidate) {
+                return Some(candidate.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Removes `~/.gemini/antigravity-cli/brain/<cid>/.tempmediaStorage` created by a headless `agy`
+/// session, reading `HOME` strictly from `env` so tests stay isolated.
+fn cleanup_agy_temp_media(env: &Env, stdout: &str) {
+    let Some(home) = env
+        .iter()
+        .find(|(k, _)| k == "HOME")
+        .map(|(_, v)| v)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    else {
+        return;
+    };
+    let Some(cid) = extract_agy_conversation_id(stdout) else {
+        return;
+    };
+    let media_dir = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(&cid)
+        .join(".tempmediaStorage");
+    if let Err(e) = fs::remove_dir_all(&media_dir)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        eprintln!("agy cleanup {}: {e}", media_dir.display());
+    }
+}
+
+/// Computes `(prompt_delta, read_file_count)` from `agy` `stream-json` stdout by comparing the
+/// first completed `agent_response` prompt size (`input_tokens + cache_read_tokens`) against the
+/// peak of subsequent completed responses.
+fn agy_video_delta(stdout: &str) -> Option<(u64, usize)> {
+    let mut first: Option<u64> = None;
+    let mut peak: Option<u64> = None;
+    let mut reads = 0usize;
+    for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(ev) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if ev.get("event").and_then(Value::as_str) != Some("step_update") {
+            continue;
+        }
+        let Some(su) = ev.get("step_update") else {
+            continue;
+        };
+        if su.get("state").and_then(Value::as_str) != Some("DONE") {
+            continue;
+        }
+        match su.get("step_type").and_then(Value::as_str) {
+            Some("agent_response") => {
+                let Some(u) = su.get("usage").filter(|v| v.is_object()) else {
+                    continue;
+                };
+                let prompt_tokens = u
+                    .get("input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .saturating_add(
+                        u.get("cache_read_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    );
+                if first.is_none() {
+                    first = Some(prompt_tokens);
+                } else {
+                    peak = Some(peak.map_or(prompt_tokens, |p| p.max(prompt_tokens)));
+                }
+            }
+            Some("tool") if su.get("tool_name").and_then(Value::as_str) == Some("read_file") => {
+                reads += 1;
+            }
+            _ => {}
+        }
+    }
+    let (Some(first), Some(peak)) = (first, peak) else {
+        return None;
+    };
+    Some((peak.saturating_sub(first), reads))
+}
+
+fn log_agy_video_delta(stdout: &str) {
+    let Some((delta, reads)) = agy_video_delta(stdout) else {
+        return;
+    };
+    if delta < AGY_VIDEO_MIN_DELTA_TOKENS {
+        eprintln!(
+            "agy warning: video media may have been omitted (prompt delta +{delta} tokens across {reads} read_file call(s))"
+        );
+    } else {
+        eprintln!("agy video ingested: prompt delta +{delta} tokens ({reads} read_file call(s))");
+    }
 }
 
 /// codex writes its reply to the last-message file; stdout only carries events.
