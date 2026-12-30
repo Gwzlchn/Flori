@@ -26,6 +26,7 @@
 ## 工作方式
 
 - 唯一入口是 `justfile`;提交前跑 `just check`。
+- 样式与小步交互改动先按改动面跑 `just ci-web` / `just ci-py` / `just ci-rust`,用 `just quick` 秒级更新本地容器预览;用户确认定稿后再跑 `just check` 合成一个提交。本地构建和部署不等 GitHub CI,`git push` 后 CI 后台异步运行即可。
 - 新依赖在提交说明里写理由。
 - 处理外部内容的 Python 一律 `python3 -I`。
 - 真实工具链与真实 AI 不进 CI,由本地 `just smoke` 覆盖;mock 只替代外部站点、AI CLI 和媒体工具。

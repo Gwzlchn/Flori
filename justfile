@@ -23,7 +23,7 @@ ci-web:
 
 ci-py:
     {{py}} -m unittest discover -s tests/steps -t tests/steps
-    {{py}} -m py_compile steps/*.py
+    {{py}} -m py_compile steps/*.py docker/*.py
 
 # Regenerate docs/openapi.json from src/api.rs and the frontend types from it.
 openapi:
@@ -56,6 +56,27 @@ image tag="local":
       args+=(--build-arg "$kv")
     done < <(HTTPS_PROXY={{proxy}} HTTP_PROXY={{proxy}} python3 -I docker/resolve-tools.py)
     {{docker_build}} "${args[@]}" --target app -t flori:{{tag}} .
+
+# Fast local update (~3-4s for UI/step tweaks): skips Rust release relink when no Rust inputs
+# changed, reuses cached tool labels from local images, and restarts flori if no job is active.
+quick:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ ! -x target/release/flori ] || [ -n "$(find Cargo.toml Cargo.lock rust-toolchain.toml src migrations prompts config -newer target/release/flori -print -quit)" ]; then
+      FLORI_BUILD_COMMIT="$(git rev-parse --short HEAD)" cargo build --release --locked
+    fi
+    (cd frontend && npx vue-tsc --noEmit && npx eslint . && npx vite build)
+    args=()
+    while IFS= read -r kv; do
+      args+=(--build-arg "$kv")
+    done < <(HTTPS_PROXY={{proxy}} HTTP_PROXY={{proxy}} python3 -I docker/resolve-tools.py --cached)
+    {{docker_build}} "${args[@]}" --target app -t flori:local .
+    set -a; . .local/deploy.env; set +a
+    if command -v sqlite3 >/dev/null && [ -f "$FLORI_DATA_DIR/flori.sqlite" ]; then
+      active="$(sqlite3 "$FLORI_DATA_DIR/flori.sqlite" "SELECT id FROM jobs WHERE status IN ('queued','running') LIMIT 1;")"
+      test -z "$active" || { echo "quick: job #$active is active; skipping container restart" >&2; exit 1; }
+    fi
+    just up local
 
 dev_data := env("FLORI_DEV_DATA", "../flori-working/dev/data")
 

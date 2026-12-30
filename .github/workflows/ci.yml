@@ -20,7 +20,57 @@ env:
 
 # Each job runs the justfile recipe of the same name, so local `just check` matches CI.
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      web: ${{ steps.filter.outputs.web }}
+      py: ${{ steps.filter.outputs.py }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: filter
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          all() {
+            printf 'rust=true\nweb=true\npy=true\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${BASE_SHA}" ] && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            changed="$(git diff --name-only "${BASE_SHA}...HEAD")"
+          elif [ "${GITHUB_EVENT_NAME}" = "push" ] && [ -n "${BEFORE_SHA}" ] && [ "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            changed="$(git diff --name-only "${BEFORE_SHA}..HEAD")"
+          else
+            all
+          fi
+          rust=false
+          web=false
+          py=false
+          while IFS= read -r file; do
+            [ -z "$file" ] && continue
+            case "$file" in
+              justfile|.github/workflows/ci.yml)
+                rust=true; web=true; py=true ;;
+              docs/openapi.json)
+                rust=true; web=true ;;
+              Cargo.toml|Cargo.lock|rust-toolchain.toml|src/*|migrations/*|prompts/*|config/*|tests/video_fetch_sigterm.rs|tests/fake/*|tests/fixtures/*)
+                rust=true ;;
+              frontend/*)
+                web=true ;;
+              steps/*|tests/steps/*|docker/*.py)
+                py=true ;;
+            esac
+          done <<< "$changed"
+          printf 'rust=%s\nweb=%s\npy=%s\n' "$rust" "$web" "$py" >> "$GITHUB_OUTPUT"
+
   rust:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -36,6 +86,8 @@ jobs:
       - run: just ci-rust
 
   web:
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -53,6 +105,8 @@ jobs:
       - run: just ci-web
 
   py:
+    needs: changes
+    if: needs.changes.outputs.py == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

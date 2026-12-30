@@ -76,15 +76,23 @@ def resolve_agy() -> dict[str, str]:
 
 
 def cached_labels() -> dict[str, str]:
-    try:
-        out = subprocess.check_output(
-            ["docker", "image", "inspect", IMAGE_TAG, "--format", "{{json .Config.Labels}}"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-        ).strip()
-        return json.loads(out) if out and out != "null" else {}
-    except (OSError, subprocess.CalledProcessError, json.JSONDecodeError):
-        return {}
+    seen: list[str] = []
+    for tag in (IMAGE_TAG, "flori:local"):
+        if tag in seen:
+            continue
+        seen.append(tag)
+        try:
+            out = subprocess.check_output(
+                ["docker", "image", "inspect", tag, "--format", "{{json .Config.Labels}}"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ).strip()
+            labels = json.loads(out) if out and out != "null" else {}
+            if labels:
+                return labels
+        except (OSError, subprocess.CalledProcessError, json.JSONDecodeError):
+            continue
+    return {}
 
 
 def validate(values: dict[str, str]) -> None:
@@ -104,7 +112,45 @@ def validate(values: dict[str, str]) -> None:
         raise ValueError(f"invalid AGY_URL: {agy_url!r}")
 
 
-def main() -> int:
+ORDER = (
+    "YT_DLP_VERSION",
+    "CODEX_VERSION",
+    "CODEX_SHA256",
+    "CLAUDE_VERSION",
+    "CLAUDE_SHA256",
+    "AGY_VERSION",
+    "AGY_URL",
+    "AGY_SHA512",
+)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    for arg in args:
+        if arg != "--cached":
+            print(f"resolve-tools: error: unknown argument {arg!r}", file=sys.stderr)
+            return 2
+    use_cached = "--cached" in args
+
+    labels: dict[str, str] | None = None
+    if use_cached:
+        labels = cached_labels()
+        cached = {key: labels.get(f"org.flori.{key.lower()}", "") for key in ORDER}
+        if all(cached.values()):
+            try:
+                validate(cached)
+            except ValueError:
+                pass
+            else:
+                print(
+                    f"tools (cached): yt-dlp={cached['YT_DLP_VERSION']} codex={cached['CODEX_VERSION']} "
+                    f"claude={cached['CLAUDE_VERSION']} agy={cached['AGY_VERSION']}",
+                    file=sys.stderr,
+                )
+                for key in ORDER:
+                    print(f"{key}={cached[key]}")
+                return 0
+
     resolvers = {
         "yt-dlp": (resolve_ytdlp, ("YT_DLP_VERSION",)),
         "codex": (resolve_codex, ("CODEX_VERSION", "CODEX_SHA256")),
@@ -112,7 +158,6 @@ def main() -> int:
         "agy": (resolve_agy, ("AGY_VERSION", "AGY_URL", "AGY_SHA512")),
     }
     values: dict[str, str] = {}
-    labels: dict[str, str] | None = None
     with ThreadPoolExecutor(max_workers=len(resolvers)) as pool:
         futures = {name: pool.submit(fn) for name, (fn, _) in resolvers.items()}
         for name, fut in futures.items():
@@ -151,17 +196,7 @@ def main() -> int:
         f"claude={values['CLAUDE_VERSION']} agy={values['AGY_VERSION']}",
         file=sys.stderr,
     )
-    order = (
-        "YT_DLP_VERSION",
-        "CODEX_VERSION",
-        "CODEX_SHA256",
-        "CLAUDE_VERSION",
-        "CLAUDE_SHA256",
-        "AGY_VERSION",
-        "AGY_URL",
-        "AGY_SHA512",
-    )
-    for key in order:
+    for key in ORDER:
         print(f"{key}={values[key]}")
     return 0
 
