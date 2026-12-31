@@ -39,7 +39,8 @@ fn find_pricing<'a>(
     model: &str,
     pricing: &'a BTreeMap<String, ModelPricing>,
 ) -> Option<&'a ModelPricing> {
-    if let Some(exact) = pricing.get(model) {
+    let base = model.split_once('@').map_or(model, |(m, _)| m);
+    if let Some(exact) = pricing.get(model).or_else(|| pricing.get(base)) {
         return Some(exact);
     }
     let lower = model.to_ascii_lowercase();
@@ -426,6 +427,8 @@ mod tests {
         // uncached = 700k @ 3.00, cache_read = 200k @ 0.30, cache_write = 100k @ 3.75, output = 50k @ 15.00
         let want = 0.7 * 3.00 + 0.2 * 0.30 + 0.1 * 3.75 + 0.05 * 15.00;
         assert!((exact - want).abs() < 1e-9);
+        let with_effort = estimate_cost_usd(&usage, Some("claude-sonnet-5-5@high"), pricing);
+        assert!((with_effort - want).abs() < 1e-9);
 
         // Substring fallbacks map cleanly to their tier pricing.
         for (alias, canonical) in [

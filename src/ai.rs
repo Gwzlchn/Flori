@@ -186,6 +186,8 @@ async fn complete_media(
             ("claude", cmd)
         }
         AiTool::Codex => {
+            let (codex_model, effort) =
+                crate::pipeline::parse_codex_model(model).map_err(StepFailure::permanent)?;
             let mut cmd = Command::new("codex");
             cmd.args(CODEX_FLAGS.split_whitespace());
             // `--image` takes several values, so each one is followed by another flag, never by
@@ -193,7 +195,11 @@ async fn complete_media(
             for image in images {
                 cmd.arg("--image").arg(&image.file);
             }
-            cmd.args(["--model", model, "-c", "history.persistence=\"none\""])
+            cmd.args(["--model", codex_model]);
+            if let Some(level) = effort {
+                cmd.args(["--effort", level]);
+            }
+            cmd.args(["-c", "history.persistence=\"none\""])
                 .args(["--web-search", "disabled", "-C"])
                 .arg(&cwd)
                 .arg("--output-last-message")

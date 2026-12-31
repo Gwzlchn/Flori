@@ -74,6 +74,16 @@ pub struct Config {
     pub codex_home: Option<PathBuf>,
 }
 
+fn validate_tool_model(tool: AiTool, value: &str, label: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    if tool == AiTool::Codex {
+        pipeline::parse_codex_model(value).map_err(|e| format!("{label}: {e}"))?;
+    }
+    Ok(())
+}
+
 fn parse_ai_defaults(raw: &str, source: &str) -> Result<AiDefaults, String> {
     let defaults: AiDefaults =
         serde_json::from_str(raw).map_err(|e| format!("parse {source}: {e}"))?;
@@ -87,9 +97,7 @@ fn parse_ai_defaults(raw: &str, source: &str) -> Result<AiDefaults, String> {
             ("translate", &models.translate),
             ("transcribe", &models.transcribe),
         ] {
-            if value.trim().is_empty() {
-                return Err(format!("{source}: tools.{tool}.{field} must not be empty"));
-            }
+            validate_tool_model(tool, value, &format!("{source}: tools.{tool}.{field}"))?;
         }
     }
     for (model, price) in &defaults.pricing {
@@ -151,18 +159,22 @@ impl Config {
         for tool in AiTool::ALL {
             let prefix = tool.as_str().to_ascii_uppercase();
             let def = &defaults.tools[&tool];
-            let note =
-                optional(&format!("FLORI_{prefix}_MODEL_NOTE")).unwrap_or_else(|| def.note.clone());
-            let translate = optional(&format!("FLORI_{prefix}_MODEL_TRANSLATE"))
-                .unwrap_or_else(|| def.translate.clone());
-            let transcribe = optional(&format!("FLORI_{prefix}_MODEL_TRANSCRIBE"))
-                .unwrap_or_else(|| def.transcribe.clone());
+            let resolve = |step: &str, fallback: &str| -> Result<String, String> {
+                let name = format!("FLORI_{prefix}_MODEL_{step}");
+                match optional(&name) {
+                    Some(val) => {
+                        validate_tool_model(tool, &val, &name)?;
+                        Ok(val)
+                    }
+                    None => Ok(fallback.to_owned()),
+                }
+            };
             ai_models.insert(
                 tool,
                 ToolModels {
-                    note,
-                    translate,
-                    transcribe,
+                    note: resolve("NOTE", &def.note)?,
+                    translate: resolve("TRANSLATE", &def.translate)?,
+                    transcribe: resolve("TRANSCRIBE", &def.transcribe)?,
                 },
             );
         }
@@ -352,8 +364,12 @@ mod tests {
         assert_eq!(defaults.translate_tool, AiTool::Agy);
         assert_eq!(defaults.transcribe_tool, AiTool::Agy);
         assert_eq!(defaults.tools[&AiTool::Agy].note, "gemini-4-neon-high");
-        assert_eq!(defaults.tools[&AiTool::Codex].note, "gpt-6.3-astra");
+        assert_eq!(defaults.tools[&AiTool::Codex].note, "gpt-6.3-astra@ultra");
         assert_eq!(defaults.tools[&AiTool::Codex].translate, "gpt-6.2-sol");
+        assert_eq!(
+            defaults.tools[&AiTool::Codex].transcribe,
+            "gpt-6.3-astra@ultra"
+        );
         assert_eq!(
             defaults.tools[&AiTool::Agy].transcribe,
             "gemini-helium-high"
@@ -382,5 +398,26 @@ mod tests {
                 .unwrap_err()
                 .contains("must not be empty")
         );
+
+        for bad in [
+            "gpt-6.3-astra@",
+            "@ultra",
+            "gpt-6.3-astra@ultra@x",
+            "gpt-6.3-astra @ultra",
+        ] {
+            let malformed = format!(
+                r#"{{"note_tool":"codex","translate_tool":"agy","transcribe_tool":"agy","tools":{{
+                    "agy":{{"note":"a","translate":"b","transcribe":"c"}},
+                    "codex":{{"note":"{bad}","translate":"b","transcribe":"c"}},
+                    "claude":{{"note":"a","translate":"b","transcribe":"c"}}
+                }}}}"#
+            );
+            assert!(
+                parse_ai_defaults(&malformed, "test")
+                    .unwrap_err()
+                    .contains("invalid codex model"),
+                "{bad}"
+            );
+        }
     }
 }

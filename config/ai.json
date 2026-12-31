@@ -9,9 +9,9 @@
       "transcribe": "gemini-helium-high"
     },
     "codex": {
-      "note": "gpt-6.3-astra",
+      "note": "gpt-6.3-astra@ultra",
       "translate": "gpt-6.2-sol",
-      "transcribe": "gpt-6.3-astra"
+      "transcribe": "gpt-6.3-astra@ultra"
     },
     "claude": {
       "note": "claude-opus-5-5",

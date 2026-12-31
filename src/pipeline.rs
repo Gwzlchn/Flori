@@ -78,6 +78,34 @@ impl FromStr for AiTool {
     }
 }
 
+/// Splits a codex model setting (`<model>` or `<model>@<effort>`, e.g. `gpt-6.3-astra@ultra`)
+/// into the CLI `--model` slug and optional `--effort` level.
+pub fn parse_codex_model(raw: &str) -> Result<(&str, Option<&str>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("AI model is not configured".to_owned());
+    }
+    if let Some((slug, effort)) = trimmed.split_once('@') {
+        if slug.is_empty()
+            || effort.is_empty()
+            || effort.contains('@')
+            || slug.chars().any(char::is_whitespace)
+            || effort.chars().any(char::is_whitespace)
+        {
+            return Err(format!(
+                "invalid codex model {raw:?}: expected <model> or <model>@<effort>"
+            ));
+        }
+        Ok((slug, Some(effort)))
+    } else if trimmed.chars().any(char::is_whitespace) {
+        Err(format!(
+            "invalid codex model {raw:?}: whitespace is not allowed"
+        ))
+    } else {
+        Ok((trimmed, None))
+    }
+}
+
 /// Feed source kinds a collection can bind. Parsing normalizes the URL per kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]

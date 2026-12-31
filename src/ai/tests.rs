@@ -294,6 +294,41 @@ async fn codex_reads_the_last_message_file() {
 }
 
 #[tokio::test]
+async fn codex_splits_model_effort_suffix_and_rejects_malformed_specs() {
+    let fx = Fixture::new(Pipeline::Arxiv, AiTool::Codex);
+    let env = fx.env();
+    let reply = complete(
+        &env,
+        AiTool::Codex,
+        "gpt-6.3-astra@ultra",
+        &format!("x\n{INPUT_MARKER}\n好"),
+        &[],
+        20 * SECOND,
+    )
+    .await;
+    assert_eq!(reply.unwrap(), "好");
+    let call = &fx.calls()[0];
+    assert_eq!(call["model"], "gpt-6.3-astra");
+    let joined = call["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        joined.contains("--model gpt-6.3-astra --effort ultra -c history.persistence=\"none\""),
+        "{joined}"
+    );
+
+    for bad in ["gpt-6.3-astra@", "@ultra", "gpt-6.3-astra@ultra@x"] {
+        let res = complete(&env, AiTool::Codex, bad, "hi", &[], SECOND).await;
+        assert_eq!(exit(res), StepExit::Permanent, "{bad}");
+    }
+    assert_eq!(fx.calls().len(), 1);
+}
+
+#[tokio::test]
 async fn failures_are_classified_for_both_tools() {
     for tool in [AiTool::Claude, AiTool::Codex] {
         // FAKE_AUTH and FAKE_RATE_LIMIT exit 1; the class still comes from the parsed output.
