@@ -325,7 +325,7 @@ async fn ask_chunk(
                 }
                 (Err(problem), Err(_)) => {
                     let message = format!("reply failed validation twice: {problem}");
-                    return Err(StepFailure::retry(message));
+                    return Err(StepFailure::permanent(message));
                 }
             }
         }

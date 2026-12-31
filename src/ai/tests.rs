@@ -284,7 +284,7 @@ async fn codex_reads_the_last_message_file() {
     let fixed = format!(
         "--ask-for-approval never exec --ignore-user-config --ignore-rules \
          --skip-git-repo-check --sandbox read-only --ephemeral --color never --json --model m-1 \
-         -c history.persistence=\"none\" -c web_search=\"disabled\" -C {cwd} \
+         -c history.persistence=\"none\" --web-search disabled -C {cwd} \
          --output-last-message {last} -"
     );
     assert_eq!(args.join(" "), fixed);
@@ -341,6 +341,12 @@ fn claude_envelope_is_read_even_when_exit_is_nonzero() {
         "",
     );
     assert_eq!(limit.unwrap_err().exit, StepExit::Retry);
+    let gateway = claude_result(
+        failed,
+        &envelope("HTTP 503 Service Unavailable from upstream", true),
+        "",
+    );
+    assert_eq!(gateway.unwrap_err().exit, StepExit::Retry);
     // A spend limit is not a rate limit.
     let spend = claude_result(ok, &envelope("Spend limit reached", true), "");
     assert_eq!(spend.unwrap_err().exit, StepExit::Permanent);
@@ -720,6 +726,12 @@ async fn agy_links_media_and_parses_stream_json_and_errors() {
         exit(ask(AiTool::Agy, "FAKE_FAIL").await.1),
         StepExit::Permanent
     );
+
+    // Assistant prose mentioning transient status phrases must not override error classification.
+    let status = std::process::Command::new("false").status().unwrap();
+    let stdout = r#"{"event":"result","result":{"status":"ERROR","error":"invalid schema","response":"503 Service Unavailable or temporarily unavailable"}}"#;
+    let err = agy_result(status, stdout, "").unwrap_err();
+    assert_eq!(err.exit, StepExit::Permanent);
 }
 
 #[test]

@@ -39,11 +39,11 @@ fn plan_drops_translate_only_when_off() {
 }
 
 #[test]
-fn ai_steps_run_once_and_arxiv_runs_in_python() {
+fn ai_steps_retry_transient_failures_and_arxiv_runs_in_python() {
     for name in StepName::ALL {
         let spec = name.spec();
         if spec.resource == Resource::Ai {
-            assert_eq!(spec.attempts, 1, "{name}");
+            assert_eq!(spec.attempts, 2, "{name}");
         }
         let python = matches!(spec.program, StepProgram::Python { .. });
         assert_eq!(
@@ -152,6 +152,11 @@ fn escape_markdown_neutralizes_obsidian_syntax() {
         escape_markdown("$5-$10 50%% <b>"),
         "\\$5-\\$10 50\\%\\% \\<b\\>"
     );
+    assert_eq!(
+        escape_markdown("涨幅 63.66% 与 100%"),
+        "涨幅 63.66% 与 100%"
+    );
+    assert_eq!(escape_markdown("a%%%b%"), "a\\%\\%\\%b%");
     assert_eq!(escape_markdown("~~~ 音乐 ~~~"), "\\~~~ 音乐 ~~~");
     assert_eq!(
         escape_markdown("- a\n+ b\n[[x]]"),

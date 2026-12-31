@@ -157,7 +157,7 @@ class BiliTest(unittest.TestCase):
         self.assertEqual(len(listing["items"]), 5)
         self.assertEqual(len(get.urls), 1)
 
-    def test_risk_control_waits_5s_and_retries_once(self) -> None:
+    def test_risk_control_waits_5s_and_15s_before_giving_up(self) -> None:
         url = "https://space.bilibili.com/88461692"
         code, listing, _ = run("bili_up", url, 5, FakeBili((412, b"<html>412</html>"), (200, load("rec.json"))))
         self.assertEqual(code, 0)
@@ -165,9 +165,15 @@ class BiliTest(unittest.TestCase):
         self.assertEqual(run.sleeps, [5])
 
         blocked = {"code": -352, "message": "风控校验失败", "ttl": 1}
-        code, listing, err = run("bili_up", url, 5, FakeBili((200, blocked), (200, blocked)))
+        code, listing, _ = run("bili_up", url, 5, FakeBili((200, blocked), (412, b""), (200, load("rec.json"))))
+        self.assertEqual(code, 0)
+        self.assertEqual(len(listing["items"]), 5)
+        self.assertEqual(run.sleeps, [5, 15])
+
+        code, listing, err = run("bili_up", url, 5, FakeBili((200, blocked), (200, blocked), (200, blocked)))
         self.assertEqual(code, feed.RETRY)
         self.assertIsNone(listing)
+        self.assertEqual(run.sleeps, [5, 15])
         self.assertEqual(err.splitlines()[-1], "B站风控,稍后再试")
 
     def test_readable_failures(self) -> None:

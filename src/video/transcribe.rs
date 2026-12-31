@@ -42,8 +42,13 @@ const MERGE_TAIL_MS: u64 = 90_000;
 const SNAP_TOLERANCE_MS: u64 = 15_000;
 /// Preferred minimum silence gap between adjacent subtitle cues when snapping a cut point.
 const MIN_PAUSE_GAP_MS: u64 = 300;
+/// Gaps at least this wide may hide speech dropped by Bilibili ASR; cut near `prev.end_ms` so any
+/// uncaptioned sentence stays intact at the start of the next window instead of splitting in half.
+const LONG_GAP_MS: u64 = 1_500;
+const LONG_GAP_PAD_MS: u64 = 200;
+const PREV_TAIL_CHARS: usize = 120;
 const WINDOW_TIMEOUT: Duration = Duration::from_secs(900);
-const MAX_KEYFRAMES_PER_SECTION: usize = 3;
+const MAX_KEYFRAMES_PER_SECTION: usize = 6;
 const VALID_LANGS: &[&str] = &["zh", "en", "ja", "ko", "other"];
 const FEEDBACK_MARKER: &str = "---FLORI-FEEDBACK---";
 /// Small tolerance for model-reported start_ms around window boundaries.
@@ -65,7 +70,7 @@ const PRIMARY_SLICE_ARGS: &[&str] = &[
     "-preset",
     "veryfast",
     "-crf",
-    "28",
+    "27",
     "-c:a",
     "aac",
     "-ac",
@@ -137,7 +142,8 @@ pub(crate) async fn transcribe_with(job_dir: &Path, out_dir: &Path, env: &Env) -
         Some(MetaValue::Int(ms)) if *ms > 0 => *ms as u64,
         _ => probe_duration_ms(&video).await.unwrap_or(0),
     };
-    let ref_tracks = collect_ref_subtitles(&fetch_dir, &fetched);
+    let tool = job.ai.transcribe_tool.unwrap_or(AiTool::Agy);
+    let ref_tracks = collect_ref_subtitles(&fetch_dir, &fetched, tool);
     let has_ref_subs = !ref_tracks.is_empty();
     let ref_cues: Vec<(String, Vec<Segment>)> = ref_tracks
         .into_iter()
@@ -149,7 +155,6 @@ pub(crate) async fn transcribe_with(job_dir: &Path, out_dir: &Path, env: &Env) -
         })
         .collect();
     let video_size = fs::metadata(&video).map_or(0, |m| m.len());
-    let tool = job.ai.transcribe_tool.unwrap_or(AiTool::Agy);
     let model = job
         .ai
         .model_transcribe
@@ -178,6 +183,7 @@ pub(crate) async fn transcribe_with(job_dir: &Path, out_dir: &Path, env: &Env) -
         );
         let offset_ms = if slice_clips { start_ms } else { 0 };
         let ref_text = window_ref_text(&ref_cues, start_ms, end_ms, offset_ms);
+        let prev_context = build_prev_context(&all_sections);
         let (output, has_vision) = transcribe_window(
             env,
             tool,
@@ -185,6 +191,7 @@ pub(crate) async fn transcribe_with(job_dir: &Path, out_dir: &Path, env: &Env) -
             &instructions,
             &title,
             uploader,
+            &prev_context,
             &video,
             video_size,
             start_ms,
@@ -261,8 +268,9 @@ pub(super) fn plan_windows(duration_ms: u64) -> Vec<(u64, u64)> {
 }
 
 /// Like [`plan_windows`], snapping each internal boundary within `±SNAP_TOLERANCE_MS` to a pause
-/// between adjacent non-overlapping subtitle cues (preferring the widest gap >= `MIN_PAUSE_GAP_MS`,
-/// otherwise the closest non-overlapping boundary).
+/// between adjacent non-overlapping subtitle cues (preferring a clean pause >= `MIN_PAUSE_GAP_MS`,
+/// cutting near `prev.end_ms` on multi-second gaps that may hide uncaptioned speech, and scoring
+/// clause boundaries when zero-gap ASR cues leave no silence).
 pub(super) fn plan_windows_with_cues(duration_ms: u64, cues: &[Segment]) -> Vec<(u64, u64)> {
     if duration_ms == 0 {
         return vec![(0, WINDOW_MS)];
@@ -278,37 +286,41 @@ pub(super) fn plan_windows_with_cues(duration_ms: u64, cues: &[Segment]) -> Vec<
                 .saturating_sub(SNAP_TOLERANCE_MS)
                 .max(start + 60_000);
             let high = (raw_end + SNAP_TOLERANCE_MS).min(duration_ms.saturating_sub(MERGE_TAIL_MS));
-            let mut best_pause: Option<(u64, u64)> = None;
-            let mut best_boundary: Option<(u64, u64)> = None;
+            // Non-dangling pauses >= MIN_PAUSE_GAP_MS: (gap, -dist). Dangling pauses (score < 0)
+            // are excluded here so they never override a clean zero-gap clause boundary.
+            let mut best_pause: Option<((u64, i64), u64)> = None;
+            // Fallback across all in-range boundaries: (semantic_score, gap, -dist).
+            let mut best_boundary: Option<((i32, u64, i64), u64)> = None;
             for pair in cues.windows(2) {
                 let (prev, next) = (&pair[0], &pair[1]);
                 if next.start_ms < prev.end_ms {
                     continue;
                 }
                 let gap = next.start_ms - prev.end_ms;
-                let mid = prev.end_ms + gap / 2;
-                if mid < low || mid > high {
+                let cut_ms = if gap >= LONG_GAP_MS {
+                    prev.end_ms + LONG_GAP_PAD_MS
+                } else {
+                    prev.end_ms + gap / 2
+                };
+                if cut_ms < low || cut_ms > high {
                     continue;
                 }
-                let dist = mid.abs_diff(raw_end);
-                if gap >= MIN_PAUSE_GAP_MS {
-                    let take = match best_pause {
-                        None => true,
-                        Some((best_gap, best_mid)) => {
-                            gap > best_gap || (gap == best_gap && dist < best_mid.abs_diff(raw_end))
-                        }
-                    };
-                    if take {
-                        best_pause = Some((gap, mid));
+                let score = cue_boundary_score(&prev.text, &next.text);
+                let neg_dist = -(cut_ms.abs_diff(raw_end) as i64);
+                if gap >= MIN_PAUSE_GAP_MS && score >= 0 {
+                    let key = (gap, neg_dist);
+                    if best_pause.is_none_or(|(best_key, _)| key > best_key) {
+                        best_pause = Some((key, cut_ms));
                     }
                 }
-                if best_boundary.is_none_or(|(best_dist, _)| dist < best_dist) {
-                    best_boundary = Some((dist, mid));
+                let b_key = (score, gap, neg_dist);
+                if best_boundary.is_none_or(|(best_key, _)| b_key > best_key) {
+                    best_boundary = Some((b_key, cut_ms));
                 }
             }
             best_pause
-                .map(|(_, mid)| mid)
-                .or(best_boundary.map(|(_, mid)| mid))
+                .map(|(_, cut)| cut)
+                .or(best_boundary.map(|(_, cut)| cut))
                 .unwrap_or(raw_end)
         } else {
             raw_end
@@ -319,9 +331,148 @@ pub(super) fn plan_windows_with_cues(duration_ms: u64, cues: &[Segment]) -> Vec<
     windows
 }
 
+/// Heuristic sentence-boundary score for zero-gap ASR subtitle pairs: penalizes dangling
+/// conjunctions at the end of `prev`, rewards topic transitions at the start of `next` and
+/// sentence-ending particles or punctuation at the end of `prev`.
+fn cue_boundary_score(prev: &str, next: &str) -> i32 {
+    const DANGLING_SUFFIXES: &[&str] = &[
+        "虽然",
+        "因为",
+        "由于",
+        "如果",
+        "要是",
+        "假如",
+        "不仅",
+        "不但",
+        "而且",
+        "并且",
+        "但是",
+        "不过",
+        "可是",
+        "所以",
+        "因此",
+        "加上",
+        "以及",
+        "或者",
+        "还是",
+        "不得不说",
+        "值得一提",
+        "根据",
+        "按照",
+        "通过",
+        "对于",
+        "关于",
+        "除了",
+    ];
+    const TOPIC_PREFIXES: &[&str] = &[
+        "接下来",
+        "回归正题",
+        "我们回归",
+        "我们正式",
+        "到了",
+        "时间来到",
+        "等到了",
+        "再来看",
+        "先来看",
+        "最后我们",
+        "首先",
+        "其次",
+        "最后",
+        "第一点",
+        "第二点",
+        "第三点",
+        "一是",
+        "二是",
+        "三是",
+        "四是",
+        "除此之外",
+        "值得一提",
+        "不过好在",
+        "不过话说",
+        "更有意思",
+        "有意思的是",
+        "这里有",
+        "这里给",
+        "这里再",
+        "顺便",
+        "视频最后",
+        "又到了",
+        "看到这",
+        "综合看",
+        "说干就干",
+        "当然了",
+        "话说回来",
+        "与此同时",
+    ];
+    const END_PARTICLES: &[&str] = &[
+        "了", "呢", "吗", "吧", "啊", "而已", "罢了", "完毕", "结束", "解读", "准备",
+    ];
+    // Subordinate temporal pre-clauses like "分析完庄家的选股逻辑" belong to the following
+    // main clause ("接下来我们正式进入…") and must not be stranded at the end of a window.
+    const PRE_CLAUSE_PREFIXES: &[&str] = &[
+        "分析完",
+        "介绍完",
+        "讲完",
+        "说完",
+        "看完",
+        "聊完",
+        "解释完",
+        "盘点完",
+        "回顾完",
+        "拆解完",
+        "梳理完",
+    ];
+    let p = prev.trim();
+    let n = next.trim();
+    if p.ends_with([',', '，', '、', '：', ':'])
+        || DANGLING_SUFFIXES.iter().any(|s| p.ends_with(s))
+        || (!p.contains(['。', '！', '？', '!', '?'])
+            && p.chars().count() <= 18
+            && PRE_CLAUSE_PREFIXES.iter().any(|pre| p.starts_with(pre)))
+    {
+        return -2;
+    }
+    let mut score = 0;
+    if TOPIC_PREFIXES.iter().any(|pre| n.starts_with(pre)) {
+        score += 2;
+    }
+    if p.ends_with(['。', '！', '？', '!', '?']) || END_PARTICLES.iter().any(|suf| p.ends_with(suf))
+    {
+        score += 1;
+    }
+    score
+}
+
+pub(super) fn build_prev_context(prior_sections: &[TranscriptSection]) -> String {
+    let Some(last) = prior_sections.last() else {
+        return String::new();
+    };
+    let headings: Vec<&str> = prior_sections
+        .iter()
+        .map(|s| s.heading.trim())
+        .filter(|h| !h.is_empty())
+        .collect();
+    let tail_para = last.paragraphs.last().map_or("", |p| p.trim());
+    let chars: Vec<char> = tail_para.chars().collect();
+    let tail: String = chars[chars.len().saturating_sub(PREV_TAIL_CHARS)..]
+        .iter()
+        .collect();
+    let mut out = String::from(
+        "\n\n前序窗口衔接参考(仅供统一人物/机构/术语写法及判断句界;若本窗开头原声与上一窗末尾文字重叠,请直接顺接后续新内容,严禁重复输出):\n",
+    );
+    if !headings.is_empty() {
+        out.push_str(&format!("- 已出小标题: {}\n", headings.join(" / ")));
+    }
+    if !tail.is_empty() {
+        out.push_str(&format!("- 上一窗末尾原文: {tail}"));
+    }
+    out
+}
+
 pub(super) fn collect_ref_subtitles(
     fetch_dir: &Path,
     fetched: &Manifest,
+    tool: AiTool,
 ) -> Vec<(String, PathBuf)> {
     if let Some(sub) = fetched.files.get("subtitle") {
         let lang = match fetched.meta.get("subtitle_language") {
@@ -346,7 +497,16 @@ pub(super) fn collect_ref_subtitles(
     if !manual.is_empty() {
         return manual;
     }
-    collect(AI_SUBTITLE)
+    let mut ai = collect(AI_SUBTITLE);
+    // Bilibili often serves `ai-zh` (Chinese ASR) alongside `ai-en` (machine-translated English)
+    // for Chinese videos; in `agy` mode (which listens directly to original audio anyway),
+    // dropping the MT English track preserves the full subtitle budget for Chinese ASR while
+    // leaving text-only `codex`/`claude` fallback with both tracks on Chinese-titled English reposts.
+    let chinese_title = fetched.title.as_deref().is_some_and(super::fetch::chinese);
+    if tool == AiTool::Agy && chinese_title && ai.iter().any(|(lang, _)| lang == "zh") {
+        ai.retain(|(lang, _)| lang == "zh");
+    }
+    ai
 }
 
 pub(super) fn window_ref_text(
@@ -395,6 +555,7 @@ async fn transcribe_window(
     instructions: &str,
     title: &str,
     uploader: Option<&str>,
+    prev_context: &str,
     video: &Path,
     video_size: u64,
     start_ms: u64,
@@ -437,6 +598,10 @@ async fn transcribe_window(
             hash.update(u.len().to_le_bytes());
             hash.update(u);
         }
+        if !prev_context.is_empty() {
+            hash.update(prev_context.len().to_le_bytes());
+            hash.update(prev_context);
+        }
         let key: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
         dir.join(format!("{key}.json"))
     });
@@ -471,7 +636,7 @@ async fn transcribe_window(
             media_path = Some(clip_path);
             _scratch = Some(dir);
             payload = format!(
-                "视频标题: {title}\n{uploader_line}文件: video.mp4\nStartTime: 0\nEndTime: {clip_dur_ms}\n片段时长: 00:00 - {} (对应全片 {} - {}){ref_block}",
+                "视频标题: {title}\n{uploader_line}文件: video.mp4\nStartTime: 0\nEndTime: {clip_dur_ms}\n片段时长: 00:00 - {} (对应全片 {} - {}){prev_context}{ref_block}",
                 clock(clip_dur_ms),
                 clock(start_ms),
                 clock(end_ms)
@@ -481,7 +646,7 @@ async fn transcribe_window(
             _scratch = None;
             media_path = Some(video.to_path_buf());
             payload = format!(
-                "视频标题: {title}\n{uploader_line}文件: video.mp4\nStartTime: {start_ms}\nEndTime: {end_ms}\n时间窗: {} - {}{ref_block}",
+                "视频标题: {title}\n{uploader_line}文件: video.mp4\nStartTime: {start_ms}\nEndTime: {end_ms}\n时间窗: {} - {}{prev_context}{ref_block}",
                 clock(start_ms),
                 clock(end_ms)
             );
@@ -505,7 +670,7 @@ async fn transcribe_window(
         _scratch = Some(dir);
         media_path = None;
         payload = format!(
-            "视频标题: {title}\n{uploader_line}转写引擎: {tool}\nStartTime: {start_ms}\nEndTime: {end_ms}\n时间窗: {} - {}{frame_block}{ref_block}",
+            "视频标题: {title}\n{uploader_line}转写引擎: {tool}\nStartTime: {start_ms}\nEndTime: {end_ms}\n时间窗: {} - {}{prev_context}{frame_block}{ref_block}",
             clock(start_ms),
             clock(end_ms)
         );
@@ -547,7 +712,7 @@ async fn transcribe_window(
                 }
             };
             parse_and_validate(&retry, val_start, val_end, val_dur).map_err(|p| {
-                StepFailure::retry(format!("{label}: reply failed validation twice: {p}"))
+                StepFailure::permanent(format!("{label}: reply failed validation twice: {p}"))
             })?
         }
     };
@@ -603,6 +768,7 @@ async fn slice_window_clip(
     dur_ms: u64,
     out: &Path,
 ) -> Result<(), StepFailure> {
+    let started = std::time::Instant::now();
     let mut bytes = run_ffmpeg_slice(env, video, start_ms, dur_ms, out, PRIMARY_SLICE_ARGS).await?;
     if bytes > MAX_DIRECT_VIDEO_BYTES {
         eprintln!(
@@ -615,6 +781,13 @@ async fn slice_window_clip(
             "sliced clip is {bytes} bytes, still over {MAX_DIRECT_VIDEO_BYTES} byte limit"
         )));
     }
+    eprintln!(
+        "video-transcribe: sliced [{}-{}] to {:.1} MB in {:.1}s",
+        clock(start_ms),
+        clock(start_ms + dur_ms),
+        bytes as f64 / 1e6,
+        started.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 

@@ -1113,7 +1113,7 @@ async fn invalid_reply_is_asked_again_once() {
 
     let fx = arxiv(&long_paper(1, Some((1, "FAKE_INVALID"))));
     let failure = translate(&fx).await.1.unwrap_err();
-    assert_eq!(failure.exit, StepExit::Retry);
+    assert_eq!(failure.exit, StepExit::Permanent);
     assert!(
         failure.message.contains("validation twice"),
         "{}",

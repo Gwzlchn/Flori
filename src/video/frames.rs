@@ -19,6 +19,14 @@ use crate::pipeline::{
 };
 
 pub(super) const THUMB_SIDE: usize = 32;
+pub(super) const ROI_SIDE: usize = 64;
+const ROI_GRID: usize = 8;
+/// Central 92% width x 68% height (skipping top 14% watermark/border and bottom 18% burned-in
+/// subtitles) scaled to 64x64 gray for planned-keyframe deduplication.
+const ROI_FILTER: &str = "crop=iw*0.92:ih*0.68:iw*0.04:ih*0.14,scale=64:64,format=gray";
+const ROI_DUP_GLOBAL_MAD: f64 = 2.2;
+const ROI_DUP_BLOCK_MAD: f64 = 10.0;
+const ROI_DUP_MAX_CHANGED_BLOCKS: usize = 1;
 /// Fallback scan when video-transcribe planned no usable keyframes.
 const SCAN_FILTER: &str = concat!(
     "scale=160:90,",
@@ -53,7 +61,7 @@ pub(super) async fn frames_with(job_dir: &Path, out_dir: &Path, ffmpeg: &Path) -
     let assets = out_dir.join("assets");
     fs::create_dir(&assets)?;
 
-    let mut kept: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut kept_rois: Vec<Vec<u8>> = Vec::new();
     let mut used_ms: BTreeSet<u64> = BTreeSet::new();
     let mut sections: Vec<Section> = Vec::with_capacity(transcript.sections.len());
     let mut asset_names: Vec<String> = Vec::new();
@@ -61,8 +69,9 @@ pub(super) async fn frames_with(job_dir: &Path, out_dir: &Path, ffmpeg: &Path) -
     for sec in &transcript.sections {
         let mut frames = Vec::new();
         for planned in &sec.keyframes {
-            let Some((best_ms, hash, thumb)) =
-                refine_and_dedup(ffmpeg, &video, planned, duration_ms, &kept, &used_ms).await?
+            let Some((best_ms, roi)) =
+                refine_and_dedup(ffmpeg, &video, planned, duration_ms, &kept_rois, &used_ms)
+                    .await?
             else {
                 continue;
             };
@@ -70,7 +79,7 @@ pub(super) async fn frames_with(job_dir: &Path, out_dir: &Path, ffmpeg: &Path) -
             let path = assets.join(&file);
             if extract_jpeg(ffmpeg, &video, best_ms, &path).await? {
                 used_ms.insert(best_ms);
-                kept.push((hash, thumb));
+                kept_rois.push(roi);
                 asset_names.push(file.clone());
                 frames.push(Frame {
                     file,
@@ -128,9 +137,9 @@ async fn refine_and_dedup(
     video: &Path,
     planned: &PlannedFrame,
     duration_ms: Option<u64>,
-    kept: &[(u64, Vec<u8>)],
+    kept_rois: &[Vec<u8>],
     used_ms: &BTreeSet<u64>,
-) -> Result<Option<(u64, u64, Vec<u8>)>, StepFailure> {
+) -> Result<Option<(u64, Vec<u8>)>, StepFailure> {
     let mut probe_times: Vec<u64> = REFINE_OFFSETS_MS
         .iter()
         .map(|offset| {
@@ -144,10 +153,10 @@ async fn refine_and_dedup(
 
     let mut best: Option<(u64, f64, Vec<u8>)> = None;
     for ms in probe_times {
-        let Some(thumb) = decode_thumb(ffmpeg, video, ms).await? else {
+        let Some(roi) = decode_roi(ffmpeg, video, ms).await? else {
             continue;
         };
-        let var = variance(&thumb);
+        let var = variance(&roi);
         if var < FLAT_VARIANCE {
             continue;
         }
@@ -160,10 +169,10 @@ async fn refine_and_dedup(
             }
         };
         if take {
-            best = Some((ms, var, thumb));
+            best = Some((ms, var, roi));
         }
     }
-    let Some((best_ms, _, thumb)) = best else {
+    let Some((best_ms, _, roi)) = best else {
         eprintln!(
             "video-frames: planned frame at {} ms is flat or unreadable, skipped",
             planned.ms
@@ -173,27 +182,20 @@ async fn refine_and_dedup(
     if used_ms.contains(&best_ms) {
         return Ok(None);
     }
-    let Some(hash) = perceptual_hash(&thumb) else {
-        return Ok(None);
-    };
-    if is_duplicate(hash, &thumb, kept) {
+    if is_roi_duplicate(&roi, kept_rois) {
         eprintln!("video-frames: planned frame at {best_ms} ms duplicates an earlier frame");
         return Ok(None);
     }
-    Ok(Some((best_ms, hash, thumb)))
+    Ok(Some((best_ms, roi)))
 }
 
-async fn decode_thumb(
-    ffmpeg: &Path,
-    video: &Path,
-    ms: u64,
-) -> Result<Option<Vec<u8>>, StepFailure> {
+async fn decode_roi(ffmpeg: &Path, video: &Path, ms: u64) -> Result<Option<Vec<u8>>, StepFailure> {
     let output = Command::new(ffmpeg)
         .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-ss"])
         .arg(format!("{}.{:03}", ms / 1000, ms % 1000))
         .arg("-i")
         .arg(video)
-        .args(["-frames:v", "1", "-vf", "scale=32:32,format=gray"])
+        .args(["-frames:v", "1", "-vf", ROI_FILTER])
         .args(["-f", "rawvideo", "pipe:1"])
         .stdin(Stdio::null())
         .output()
@@ -202,10 +204,54 @@ async fn decode_thumb(
     if !output.status.success() {
         return Ok(None);
     }
-    if output.stdout.len() != THUMB_SIDE * THUMB_SIDE {
+    if output.stdout.len() != ROI_SIDE * ROI_SIDE {
         return Ok(None);
     }
     Ok(Some(output.stdout))
+}
+
+/// Checks whether a 64x64 central-ROI frame is visually identical to any kept ROI, tolerating
+/// minor compression noise or a single border cell leak while preserving same-template tables,
+/// filings, and K-line popups whose numbers or bars differ in 2+ local 8x8 blocks.
+pub(super) fn is_roi_duplicate(pixels: &[u8], seen: &[Vec<u8>]) -> bool {
+    const N: usize = ROI_SIDE * ROI_SIDE;
+    const CELL: usize = ROI_SIDE / ROI_GRID;
+    const CELL_PIXELS: f64 = (CELL * CELL) as f64;
+    if pixels.len() != N {
+        return false;
+    }
+    seen.iter().any(|prev| {
+        if prev.len() != N {
+            return false;
+        }
+        let total_diff: u64 = pixels
+            .iter()
+            .zip(prev)
+            .map(|(&a, &b)| u64::from(a.abs_diff(b)))
+            .sum();
+        if (total_diff as f64 / N as f64) > ROI_DUP_GLOBAL_MAD {
+            return false;
+        }
+        let mut changed_blocks = 0usize;
+        for by in 0..ROI_GRID {
+            for bx in 0..ROI_GRID {
+                let mut block_diff = 0u64;
+                for dy in 0..CELL {
+                    let row = (by * CELL + dy) * ROI_SIDE + bx * CELL;
+                    for dx in 0..CELL {
+                        block_diff += u64::from(pixels[row + dx].abs_diff(prev[row + dx]));
+                    }
+                }
+                if (block_diff as f64 / CELL_PIXELS) > ROI_DUP_BLOCK_MAD {
+                    changed_blocks += 1;
+                    if changed_blocks > ROI_DUP_MAX_CHANGED_BLOCKS {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    })
 }
 
 async fn extract_jpeg(

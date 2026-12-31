@@ -67,7 +67,7 @@ def http_get(url: str, signed_in: bool = False) -> tuple[int, bytes]:
 
 
 def bili_data(path: str, get) -> dict:
-    for wait in (5, None):
+    for wait in (5, 15, None):
         status, body = get(API + path)
         payload = json.loads(body) if status == 200 else {}
         if status != 412 and payload.get("code") not in (-352, -412):

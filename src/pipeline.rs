@@ -228,7 +228,7 @@ impl StepName {
         const MIN: u64 = 60;
         let (program, resource, timeout_s, attempts) = match self {
             StepName::VideoFetch => (StepProgram::BuiltIn, Resource::Net, 120 * MIN, 3),
-            StepName::VideoTranscribe => (StepProgram::BuiltIn, Resource::Ai, 120 * MIN, 1),
+            StepName::VideoTranscribe => (StepProgram::BuiltIn, Resource::Ai, 120 * MIN, 2),
             StepName::VideoFrames => (StepProgram::BuiltIn, Resource::Cpu, 120 * MIN, 2),
             StepName::ArxivFetch => (
                 StepProgram::Python {
@@ -248,8 +248,8 @@ impl StepName {
                 10 * MIN,
                 2,
             ),
-            StepName::Note => (StepProgram::BuiltIn, Resource::Ai, 35 * MIN, 1),
-            StepName::Translate => (StepProgram::BuiltIn, Resource::Ai, 180 * MIN, 1),
+            StepName::Note => (StepProgram::BuiltIn, Resource::Ai, 35 * MIN, 2),
+            StepName::Translate => (StepProgram::BuiltIn, Resource::Ai, 180 * MIN, 2),
             StepName::Publish => (StepProgram::BuiltIn, Resource::Local, 5 * MIN, 2),
         };
         StepSpec {
@@ -580,16 +580,21 @@ pub fn clock(ms: u64) -> String {
 }
 
 /// Escapes plain transcript text so Obsidian shows it literally: emphasis, code, links, tags,
-/// math, HTML, `%%` comments, and list or fence markers at the start of a line.
+/// math, HTML, `%%` comments (leaving lone `%` unescaped for searchability), and list or fence
+/// markers at the start of a line.
 pub fn escape_markdown(text: &str) -> String {
-    const SPECIAL: &[char] = &['\\', '`', '*', '_', '[', ']', '<', '>', '$', '#', '%'];
+    const SPECIAL: &[char] = &['\\', '`', '*', '_', '[', ']', '<', '>', '$', '#'];
     let mut out = String::with_capacity(text.len());
     let mut line_start = true;
-    for c in text.chars() {
-        if SPECIAL.contains(&c) || (line_start && matches!(c, '-' | '+' | '~')) {
+    let mut prev_percent = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let double_percent = c == '%' && (prev_percent || chars.peek() == Some(&'%'));
+        if SPECIAL.contains(&c) || double_percent || (line_start && matches!(c, '-' | '+' | '~')) {
             out.push('\\');
         }
         out.push(c);
+        prev_percent = c == '%';
         line_start = c == '\n';
     }
     out

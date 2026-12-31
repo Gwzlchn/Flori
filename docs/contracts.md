@@ -19,7 +19,7 @@ env    env_clear 后只注入 PATH LANG=C.UTF-8 HOME TMPDIR FLORI_STEP FLORI_ATT
 
 - `<nn>` 是从 01 开始的两位序号,即 steps 表的 seq。
 - 子进程放进独立进程组。超时或取消时先给进程组发 SIGTERM,10s 后 SIGKILL。
-- 自动重试间隔 30s、120s;AI 步骤只尝试 1 次,不自动重试。达到尝试次数上限后,步骤和 job 都记为 failed。
+- 自动重试间隔 30s、120s;退出码 20(永久失败)与 30(凭据失效)不自动重试,仅退出码 10(限流、瞬态故障)与超时按步骤尝试上限退避重试。达到尝试次数上限后,步骤和 job 都记为 failed。
 - FLORI_ATTEMPT 与日志头里的 attempt 是该步骤的累计尝试次数,手动 retry 后继续累加。超时按可重试处理,steps.exit_code 记 null。
 - 取消时执行器给步骤进程组发 SIGTERM。AI 步骤收到 SIGTERM 后立即 SIGKILL 自己的 CLI 进程组并退出 10;job 与步骤状态以 HTTP 层写入的 canceled 为准。
 - 按步骤名找前序产物:`steps/*-<name>/manifest.json`(`pipeline::find_step`)。
@@ -70,12 +70,12 @@ env    env_clear 后只注入 PATH LANG=C.UTF-8 HOME TMPDIR FLORI_STEP FLORI_ATT
 | 步骤 | 资源 | 输出 | 超时 | 尝试 |
 |---|---|---|---|---|
 | video-fetch | net | video.mp4(发布后保留在 job 目录)、可选 subtitle.srt(转写用的人工字幕,选轨规则见下)、subtitle_zh.srt(中文人工字幕,作译文)、manual_subtitle_<lang>.srt(原声未知时的人工字幕)与 ai_subtitle_<lang>.srt(B站 AI 字幕),后两种待 video-transcribe 核对语言;meta: title, uploader, duration_ms, published, width, height, fps, vcodec, acodec, tags(字符串数组), filesize_bytes(video.mp4 的字节数),有 subtitle.srt 时另有 subtitle_language;除 filesize_bytes 外取 yt-dlp 所报下载格式的值,逐项校验:宽高 1–65535 的整数,fps 在 (0, 1000],编码只含字母数字与 `._+-` 且不超过 64 字符,`none` 不写,标签去空白与重复,单个不超过 100 字符、合计不超过 500 字符;不合规、拿不到或标签为空时省略该项 | 2h | 3 |
-| video-transcribe | ai | transcript.json(按 <=6 分钟窗口生成语义分节、小标题、多自然段文字与规划配图;默认 `agy` 原生读 `video.mp4`,切至 `codex`/`claude` 时须有下载字幕并配均匀采样帧校对)、可选 subtitle_zh.srt;meta: origin(ai\|ai+subtitle), tool, language, model, windows, sections, vision(bool) | 2h | 1 |
-| video-frames | cpu | assets/frame-<ms>.jpg(按规划时间点 ±400ms 采样避开纯色转场,pHash+SSIM 去重,1600px 高清导出;全片无规划帧且 video-transcribe 的 meta.vision 不为 true 时回退场景扫描每节至多 1 张)、sections.json `[{start_ms, heading, frames:[{file, ms, caption}], text}]`、由它渲染的 transcript.md(`## [MM:SS] 小标题`、`![视觉说明](assets/...)`、自然段) | 2h | 2 |
+| video-transcribe | ai | transcript.json(按 <=6 分钟窗口生成语义分节、小标题、多自然段文字与规划配图;默认 `agy` 原生读 `video.mp4`,切至 `codex`/`claude` 时须有下载字幕并配均匀采样帧校对)、可选 subtitle_zh.srt;meta: origin(ai\|ai+subtitle), tool, language, model, windows, sections, vision(bool) | 2h | 2 |
+| video-frames | cpu | assets/frame-<ms>.jpg(按规划时间点 ±400ms 采样避开纯色转场,64×64 中心主体 ROI 全局+8×8 局部块差异去重,1600px 高清导出;全片无规划帧且 video-transcribe 的 meta.vision 不为 true 时回退场景扫描 pHash+SSIM 去重每节至多 1 张)、sections.json `[{start_ms, heading, frames:[{file, ms, caption}], text}]`、由它渲染的 transcript.md(`## [MM:SS] 小标题`、`![视觉说明](assets/...)`、自然段) | 2h | 2 |
 | arxiv-fetch | net | page.html、资源原件;meta: arxiv_id(去版本号), version("vN",拿不到时省略), title, authors, abstract, html_source(arxiv\|ar5iv), published(arXiv API 的第一版日期 YYYY-MM-DD)与 primary_category(如 cs.LG),后两项拿不到时省略;categories(API 列出的全部分类,字符串数组,去重,每项至多 64 字符、至多 32 项)、comment(作者备注)与 journal_ref(期刊引用)取自 API,压成一行、去掉控制字符,至多 1000 字符,没有时省略;官方页截断且没有 ar5iv 时退出 10,两处都确定没有 HTML 时退出 20 | 15m | 3 |
 | arxiv-convert | cpu | original.md、figures.json、assets/;公式取 MathML alttext 写成 `$…$`/`$$…$$`,其中未转义的 `$`(`\text{}` 里的公式)依次换成 `\(`、`\)`,公式编号去掉 `$`,公式只在自己的定界符处结束;正文文字里的 `[`、`]`、`!` 一律转义,链接、图片与脚注只由 convert 写出,链接地址百分号编码;算法浮动体(`ltx_algorithm`、`ltx_float_algorithm`)写成 `>` 引用块并保留 `U+2003` 缩进;figures.json 见下 | 10m | 2 |
-| note | ai | note.md(读原文与全部关键帧或 figures.json 里的全部论文图,只受单次请求的上限约束;中文输出,只有正文,可用 `![描述](assets/<basename>)` 插图);单次调用超时 1800s | 35m | 1 |
-| translate(auto 时排入) | ai | arXiv:translation.md;视频:读 sections.json,非中文写双语 transcript.md(含小标题与多段原文折叠);中文跳过;每块调用超时 600s | 3h | 1 |
+| note | ai | note.md(读原文与全部关键帧或 figures.json 里的全部论文图,只受单次请求的上限约束;中文输出,只有正文,可用 `![描述](assets/<basename>)` 插图);单次调用超时 1800s | 35m | 2 |
+| translate(auto 时排入) | ai | arXiv:translation.md;视频:读 sections.json,非中文写双语 transcript.md(含小标题与多段原文折叠);中文跳过;每块调用超时 600s | 3h | 2 |
 | publish | local | meta: vault_path(相对 FLORI_VAULT_DIR,含 vault 名), note_file(主笔记文件名), description(同 frontmatter 的 description,抽不到时省略) | 5m | 2 |
 
 全局 Semaphore(2) 限制同时运行的步骤数,ai 另有 Semaphore(1),local 不占全局名额。
@@ -117,7 +117,7 @@ env    env_clear 后只注入 PATH LANG=C.UTF-8 HOME TMPDIR FLORI_STEP FLORI_ATT
   - manual_subtitle_<lang>.srt:原声未知时,`--sub-langs` 里每种语言取最好的一条人工字幕,不写 subtitle.srt 与 subtitle_zh.srt:中文轨可能是原话,也可能是社区译文。
   - `--sub-langs`:原声是 zh、en 以外的已知语言时为 `<原声>.*,zh.*`(英文轨用不上,而任一语言下载失败会中止整次字幕下载);其余情况为 `zh.*,en.*`。B站另按同样的语言加 `ai-<lang>`,即 `zh.*,en.*,ai-zh,ai-en`。
   - B站 AI 字幕 `ai-<lang>`:只对登录的 SESSDATA 列出,没有 SESSDATA 时照旧只有人工字幕。<lang> 是原声时它是语音识别,否则是机器翻译,B站不标明是哪种。没有 subtitle.srt 时才保留为 ai_subtitle_<lang>.srt(与 manual_subtitle_<lang>.srt 并存),有 subtitle.srt 时删除;从不作 subtitle.srt 或 subtitle_zh.srt。
-- video-transcribe:默认由 `agy` 按 6 分钟(360000ms)窗口切分视频,尾部不足 90s 时并入上一窗口(单窗至多 450s),有参考字幕时切点在 ±15s 内吸附相邻字幕停顿间隙(优先 >=300ms 的最大间隙,否则取最近不重叠边界);每窗调用 `agy` 的 `read_file` 读取工作目录下的 `video.mp4` 软链(`FPS: 1`、`MediaResolution: "medium"`、`ContentLayers: ["frames", "audio", "transcript"]`),并传入可选的 `uploader`(UP主/作者名称);单窗且原视频 <=18MB 时直读原文件,多窗或 >18MB 时先用 `ffmpeg`(1fps、`<=960px`、crf 28、32kbps 16kHz 单声道 AAC;产物仍 >18MB 时自动降为 `<=768px`、crf 32、24kbps AAC 重编一次)切出本窗临时片段以稳妥低于 `agy` 24 MiB 内联媒体上限,并在写入 `transcript.json` 前把时间戳加回 `start_ms`,调用结束后清理 `brain/<cid>/.tempmediaStorage`,而 `video-frames` 仍从原 `video.mp4` 抽取高清关键帧。`manifest.meta` 写入 `vision`(bool,表示全部窗口是否均具备视觉输入)。若 `job.ai.transcribe_tool` 选 `codex` 或 `claude`,则要求存在参考字幕(无字幕直接退出 20),并用 `ffmpeg` 均匀抽取至多 16 张 `<=768px` JPEG 采样帧随字幕一起送入 `ai::complete` 校对。若有下载字幕,只把落在本窗内的 cue 作辅助参考(多轨时按 `zh` 优先分轨标名并平分字符预算)。每窗结果按 sha256(tool‖指令‖model‖start_ms‖end_ms‖video_size‖参考字幕[‖uploader]) 缓存在 FLORI_CACHE_DIR。输出校验失败时带反馈重问 1 次,两次失败退出 10。非中文且 `video-fetch` 未输出 `subtitle_zh` 但留有 `manual_subtitle_zh.srt` 时,复制为本步 `subtitle_zh.srt`。
+- video-transcribe:默认由 `agy` 按 6 分钟(360000ms)窗口切分视频,尾部不足 90s 时并入上一窗口(单窗至多 450s),有参考字幕时切点在 ±15s 内吸附相邻字幕停顿或句界(优先 >=300ms 的非悬空停顿,>=1500ms 空档贴前句末后 200ms 切以避免劈开漏识句,零间隙字幕按话题转折与句末词打分吸附);每窗调用 `agy` 的 `read_file` 读取工作目录下的 `video.mp4` 软链(`FPS: 1`、`MediaResolution: "medium"`、`ContentLayers: ["frames", "audio", "transcript"]`),传入可选的 `uploader`(UP主/作者名称),多窗时向后续窗口附带前序小标题与上一窗末尾原文作专名统一及防重衔接参考;单窗且原视频 <=18MB 时直读原文件,多窗或 >18MB 时先用 `ffmpeg`(1fps、`<=960px`、crf 27、32kbps 16kHz 单声道 AAC;产物仍 >18MB 时自动降为 `<=768px`、crf 32、24kbps AAC 重编一次)切出本窗临时片段以稳妥低于 `agy` 24 MiB 内联媒体上限,并在写入 `transcript.json` 前把时间戳加回 `start_ms`,调用结束后清理 `brain/<cid>/.tempmediaStorage`,而 `video-frames` 仍从原 `video.mp4` 抽取高清关键帧。`manifest.meta` 写入 `vision`(bool,表示全部窗口是否均具备视觉输入)。若 `job.ai.transcribe_tool` 选 `codex` 或 `claude`,则要求存在参考字幕(无字幕直接退出 20),并用 `ffmpeg` 均匀抽取至多 16 张 `<=768px` JPEG 采样帧随字幕一起送入 `ai::complete` 校对。若有下载字幕,只把落在本窗内的 cue 作辅助参考(`agy` 模式下中文标题视频仅回退 B站 AI 字幕且含 `ai_subtitle_zh` 时过滤机翻 `ai_subtitle_en`;多轨时按 `zh` 优先分轨标名并平分字符预算)。每窗结果按 sha256(tool‖指令‖model‖start_ms‖end_ms‖video_size‖参考字幕[‖uploader][‖前序衔接参考]) 缓存在 FLORI_CACHE_DIR。输出校验失败时带反馈重问 1 次,两次失败退出 20。非中文且 `video-fetch` 未输出 `subtitle_zh` 但留有 `manual_subtitle_zh.srt` 时,复制为本步 `subtitle_zh.srt`。
 - arxiv-fetch:官方 HTML 偶尔返回 200 但内容被截断,必须检查完整闭合;ar5iv 对没有 HTML 的论文返回 200 落地页,必须识别;两者都不可用时退出 20,不回退 PDF。
 - translate:
   - 判定:去掉公式、代码、URL、时间戳后,汉字/(汉字+字母) ≥ 0.3 且几乎没有假名和谚文 → 中文,跳过;可比较的字母不足 200 个 → unknown,跳过。判定函数只在 Rust 里实现一次。
@@ -128,7 +128,7 @@ env    env_clear 后只注入 PATH LANG=C.UTF-8 HOME TMPDIR FLORI_STEP FLORI_ATT
     - 没有 subtitle_zh 时由 AI 逐块翻译(有小标题的节以 `### <heading>\n\n<text>` 送译,译回拆出小标题),转写不做占位符(只保护字面 `⟦`)。
   - 串行;每块结果按 sha256(prompt‖model‖payload) 缓存,手动重试只补未缓存的块;每段都合格时才缓存。
   - 校验:整块回复必须是 JSON,段数、id 与顺序同输入;每段 text 非空,本段的每个占位符至少出现一次,不含本段没有的占位符。占位符可以重复,如 "from 1.534 to 0.642 $\mu$s" 译成两个数后各带单位,每次都还原成同一原文。
-  - 有任何问题时带反馈再问 1 次。两次回复都整块不合格时退出 10;否则每段用重问回复里合格的文字,没有时用第一次回复里合格的,两次都不合格的段保留原文,占位符还原,与原文一字不差:论文写原文块,视频同没有中文的节只写原文。每个这样的段在 job.log 记一行块号、id 与原因,步骤照常成功。
+  - 有任何问题时带反馈再问 1 次。两次回复都整块不合格时退出 20;否则每段用重问回复里合格的文字,没有时用第一次回复里合格的,两次都不合格的段保留原文,占位符还原,与原文一字不差:论文写原文块,视频同没有中文的节只写原文。每个这样的段在 job.log 记一行块号、id 与原因,步骤照常成功。
   - 超过 25 块不调用 AI:只写 meta.skipped_reason=too_long 与块数,退出 0;笔记与原文照常发布,详情页显示原因。用 subtitle_zh 翻译的视频不受此限。
 - note:
   - 一次调用同时发原文与图,图按序号 [N] 列出,序号即附图顺序。视频按时间顺序发 sections 里的全部关键帧,每张写时间、视觉说明与该节小标题(无小标题时取文字前 150 字);笔记每个要点只要有能说明它的画面就配一张。论文按 figures.json 的顺序发每个图的全部图片,每张都写该图的 "label: caption" 前 300 字;只取 arxiv-convert 的 manifest.assets 里有的名字,同一张图只发一次;arxiv-convert 的 manifest 缺少 figures 时退出 20。
@@ -164,8 +164,8 @@ claude -p --model <必填> --tools "" --input-format stream-json --output-format
   - 调用后补全 call.json:finished、duration_ms、timed_out、exit_code、signal、outcome(ok|failed)、error_class(auth|retry|permanent)、error 与 usage(从 CLI stdout 解析出的规范化 token 用量,无用量时为 null)。stdout 原样写成 out.json(非空且每个非空行都是 JSON 时)或 out.txt,stderr 末尾 16 KiB 写成 err.txt。若运行在 `$DATA/jobs/<id>/` 下,同时向 `$DATA/ai-usage.jsonl` 追加一行用量日志。不论回复之后能否通过校验都写;translate 带反馈的重问是另一次调用。
   - 记录不含环境变量,所以没有令牌和代理口令。写失败只在 job.log 记一行,不影响步骤。model 为空、图片被拒的调用不启动 CLI,也不写;CLI 启动失败(如不在 PATH)时照常写,exit_code 为 null,out.txt 为空;被 SIGTERM 中止的调用只留调用前的两个文件。
   - translate 缓存命中的块不调用、不写记录,只在 job.log 记一行。
-- codex:`--ask-for-approval never exec --ignore-user-config --ignore-rules --skip-git-repo-check --sandbox read-only --ephemeral --color never --json [--image <file>]… --model M -c history.persistence="none" -c web_search="disabled" -C <空目录> --output-last-message <file> -`。`--image` 每张图一次,放在 `--model` 之前,因为它会吞掉后面的多个值。省略 `--strict-config` 以兼容宿主机新版 `config.toml`。
-- agy:`--no-server --sandbox --dangerously-skip-permissions --disable-slash-commands --settings {"showHeadlessSessions":false} --model M --input-format stream-json --output-format stream-json`。stdin 是单行 NDJSON `{"event":"user","message":{"content": <text>}}`;视频或图片以软链(失败则复制)放入本次调用的临时 `cwd/`(`video.mp4` 或 `img-N.<ext>`)。成功判据:stdout 里 `event=result` 的事件 `result.status=="SUCCESS"`、`response` 非空且退出码 0。
+- codex:`--ask-for-approval never exec --ignore-user-config --ignore-rules --skip-git-repo-check --sandbox read-only --ephemeral --color never --json [--image <file>]… --model M -c history.persistence="none" --web-search disabled -C <空目录> --output-last-message <file> -`。`--image` 每张图一次,放在 `--model` 之前,因为它会吞掉后面的多个值。省略 `--strict-config` 以兼容宿主机新版 `config.toml`。
+- agy:`--no-server --sandbox --dangerously-skip-permissions --disable-slash-commands --settings {"showHeadlessSessions":false} --model M --input-format stream-json --output-format stream-json`。stdin 是单行 NDJSON `{"event":"user","message":{"content": <text>}}`;视频或图片以软链(失败则复制)放入本次调用的临时 `cwd/`(`video.mp4` 或 `img-N.<ext>`)。成功判据:stdout 里 `event=result` 的事件 `result.status=="SUCCESS"`、`response` 非空且退出码 0;失败分类仅看 `status`/`error` 与 stderr,assistant `response` 正文不参与分类。
 
 ## 契约 2:vault 布局与 frontmatter
 
@@ -270,7 +270,7 @@ $DATA/vault/<FLORI_VAULT_NAME>/<domain>/<collection | unsorted>/<YYYY-MM-DD>-<bi
     | yt_channel | `https://www.youtube.com/@<handle>/videos`,或把 `@<handle>` 换成 `channel/<id>`、`c/<name>`、`user/<name>` |
     | yt_playlist | `https://www.youtube.com/playlist?list=<id>` |
 
-  - B站用 4 个公开 JSON 接口,带 UA 与 Referer,匿名可用;遇到 HTTP 412 或 code -352、-412 时等 5s 重试 1 次。SESSDATA 只在 bili_fav 的请求里发给 api.bilibili.com,其余三种公开列表匿名请求,频繁刷新触发的风控只落在 IP 上。
+  - B站用 4 个公开 JSON 接口,带 UA 与 Referer,匿名可用;遇到 HTTP 412 或 code -352、-412 时依次等 5s、15s 重试至多 2 次。SESSDATA 只在 bili_fav 的请求里发给 api.bilibili.com,其余三种公开列表匿名请求,频繁刷新触发的风控只落在 IP 上。
   - YouTube 用 `yt-dlp --flat-playlist --playlist-end N --extractor-args youtubetab:approximate_date -J --proxy $FLORI_VIDEO_PROXY`。
   - 除 yt_playlist 按列表顺序、bili_fav 按收藏时间外,其余按发布时间新的在前。
 - 内部接口:`AppState{db, exec, config}`;`ExecHandle::{wake(), cancel(job_id)}`;`pipeline::plan(pipeline, translate) -> Vec<StepSpec>`。

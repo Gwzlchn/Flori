@@ -6,7 +6,7 @@ use std::{
 
 use super::{fetch::*, frames::*, transcribe::*, *};
 use crate::pipeline::{
-    self, Manifest, MetaValue, Section, StepExit, StepResult, read_json, write_manifest,
+    self, AiTool, Manifest, MetaValue, Section, StepExit, StepResult, read_json, write_manifest,
 };
 
 fn fixture(name: &str) -> PathBuf {
@@ -667,7 +667,9 @@ fn transcript_json_validates_windows_and_matches_contract() {
     assert_eq!(parsed.language, "zh");
     assert_eq!(parsed.sections.len(), 1);
     assert!(parse_and_validate(r#"{"language":"zh","sections":[]}"#, 0, 60_000, 60_000).is_err());
-    let too_many = r#"{"language":"zh","sections":[{"start_ms":0,"heading":"x","paragraphs":["p"],"keyframes":[{"ms":1,"caption":"a"},{"ms":2,"caption":"b"},{"ms":3,"caption":"c"},{"ms":4,"caption":"d"}]}]}"#;
+    let six_ok = r#"{"language":"zh","sections":[{"start_ms":0,"heading":"x","paragraphs":["p"],"keyframes":[{"ms":1,"caption":"a"},{"ms":2,"caption":"b"},{"ms":3,"caption":"c"},{"ms":4,"caption":"d"},{"ms":5,"caption":"e"},{"ms":6,"caption":"f"}]}]}"#;
+    assert!(parse_and_validate(six_ok, 0, 60_000, 60_000).is_ok());
+    let too_many = r#"{"language":"zh","sections":[{"start_ms":0,"heading":"x","paragraphs":["p"],"keyframes":[{"ms":1,"caption":"a"},{"ms":2,"caption":"b"},{"ms":3,"caption":"c"},{"ms":4,"caption":"d"},{"ms":5,"caption":"e"},{"ms":6,"caption":"f"},{"ms":7,"caption":"g"}]}]}"#;
     assert!(parse_and_validate(too_many, 0, 60_000, 60_000).is_err());
 }
 
@@ -1459,7 +1461,7 @@ fn ref_subtitles_prefer_manual_order_zh_first_and_label_tracks() {
     );
     let fetch_dir = job.path().join("steps/01-video-fetch");
     let fetched = pipeline::read_manifest(&fetch_dir).unwrap();
-    let tracks = collect_ref_subtitles(&fetch_dir, &fetched);
+    let tracks = collect_ref_subtitles(&fetch_dir, &fetched, AiTool::Agy);
     let langs: Vec<&str> = tracks.iter().map(|(l, _)| l.as_str()).collect();
     assert_eq!(langs, ["zh", "en"]);
 
@@ -1473,7 +1475,7 @@ fn ref_subtitles_prefer_manual_order_zh_first_and_label_tracks() {
     );
     let fetch_dir_m = job_manual.path().join("steps/01-video-fetch");
     let fetched_m = pipeline::read_manifest(&fetch_dir_m).unwrap();
-    let langs_m: Vec<String> = collect_ref_subtitles(&fetch_dir_m, &fetched_m)
+    let langs_m: Vec<String> = collect_ref_subtitles(&fetch_dir_m, &fetched_m, AiTool::Agy)
         .into_iter()
         .map(|(l, _)| l)
         .collect();
@@ -1560,7 +1562,7 @@ async fn multi_window_transcribe_slices_clips_and_shifts_timestamps() {
             "fps=1,scale='min(960,iw)':-2",
             "-c:v libx264",
             "-preset veryfast",
-            "-crf 28",
+            "-crf 27",
             "-c:a aac",
             "-ac 1",
             "-ar 16000",
@@ -1631,7 +1633,7 @@ async fn slice_window_clip_retries_with_tighter_encode_when_oversized() {
         "{}",
         lines[0]
     );
-    assert!(lines[0].contains("-crf 28"), "{}", lines[0]);
+    assert!(lines[0].contains("-crf 27"), "{}", lines[0]);
     assert!(lines[0].contains("-b:a 32k"), "{}", lines[0]);
     assert!(
         lines[1].contains("fps=1,scale='min(768,iw)':-2"),
@@ -1806,4 +1808,121 @@ async fn codex_transcribe_refines_reference_subs_and_rejects_missing_subs() {
     assert_eq!(manifest.meta["vision"], MetaValue::Bool(true));
     let transcript: Transcript = read_json(&out.join(TRANSCRIPT_JSON)).unwrap();
     assert_eq!(transcript.sections[0].heading, "字幕校对节");
+}
+
+#[test]
+fn roi_dedup_keeps_same_template_tables_and_drops_same_slide_with_minor_noise() {
+    let base: Vec<u8> = (0..ROI_SIDE * ROI_SIDE)
+        .map(|i| ((i * 7 + (i / ROI_SIDE) * 13) % 220 + 20) as u8)
+        .collect();
+    let mut same_slide = base
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| p.saturating_add((i % 3) as u8))
+        .collect::<Vec<_>>();
+    for dy in 0..8 {
+        for dx in 0..8 {
+            same_slide[dy * ROI_SIDE + dx] = same_slide[dy * ROI_SIDE + dx].wrapping_add(40);
+        }
+    }
+    assert!(is_roi_duplicate(&same_slide, std::slice::from_ref(&base)));
+
+    let mut next_quarter = base.clone();
+    for &(bx, by) in &[(2, 2), (3, 2), (4, 3)] {
+        for dy in 0..8 {
+            for dx in 0..8 {
+                let idx = (by * 8 + dy) * ROI_SIDE + (bx * 8 + dx);
+                next_quarter[idx] = next_quarter[idx].saturating_add(30);
+            }
+        }
+    }
+    assert!(!is_roi_duplicate(&next_quarter, &[base]));
+}
+
+#[test]
+fn chinese_title_filters_bilibili_mt_english_ai_subtitle_and_snaps_clause_boundaries() {
+    let job = fetched_job(
+        "zh",
+        &[
+            ("ai_subtitle_en", "ai_subtitle_en.srt", "en"),
+            ("ai_subtitle_zh", "ai_subtitle_zh.srt", "zh"),
+        ],
+        &[],
+    );
+    let fetch_dir = job.path().join("steps/01-video-fetch");
+    let mut fetched = pipeline::read_manifest(&fetch_dir).unwrap();
+    fetched.title = Some("福建老哥坐庄记".into());
+    let tracks = collect_ref_subtitles(&fetch_dir, &fetched, AiTool::Agy);
+    let langs: Vec<&str> = tracks.iter().map(|(l, _)| l.as_str()).collect();
+    assert_eq!(langs, ["zh"]);
+
+    // Non-agy text-only tools keep both tracks in case a Chinese-titled video has English audio.
+    let codex_tracks = collect_ref_subtitles(&fetch_dir, &fetched, AiTool::Codex);
+    let codex_langs: Vec<&str> = codex_tracks.iter().map(|(l, _)| l.as_str()).collect();
+    assert_eq!(codex_langs, ["zh", "en"]);
+
+    // If a Chinese-titled video only has `ai_subtitle_en`, `en` is preserved even for `agy`.
+    let en_only_job = fetched_job("zh", &[("ai_subtitle_en", "ai_subtitle_en.srt", "en")], &[]);
+    let en_only_dir = en_only_job.path().join("steps/01-video-fetch");
+    let mut en_only_fetched = pipeline::read_manifest(&en_only_dir).unwrap();
+    en_only_fetched.title = Some("【中字】英文演讲".into());
+    let en_only_tracks = collect_ref_subtitles(&en_only_dir, &en_only_fetched, AiTool::Agy);
+    assert_eq!(en_only_tracks.len(), 1);
+    assert_eq!(en_only_tracks[0].0, "en");
+
+    let zero_gap = [
+        segment(355_000, 358_000, "关于这只股票的前期横盘走势"),
+        segment(358_000, 360_050, "虽然表面上看成交量并不算大"),
+        segment(360_050, 363_000, "但底仓其实已经悄悄建好了"),
+        segment(363_000, 367_000, "到了3月15日主力正式开始拉抬"),
+    ];
+    assert_eq!(
+        plan_windows_with_cues(600_000, &zero_gap),
+        [(0, 363_000), (363_000, 600_000)]
+    );
+
+    // Subordinate pre-clauses ("分析完庄家的选股逻辑") must not be cut right before "接下来…".
+    let pre_clause = [
+        segment(355_080, 356_630, "背后就有这层逻辑"),
+        segment(356_630, 358_410, "分析完庄家的选股逻辑"),
+        segment(358_410, 361_049, "接下来我们正式进入操盘环节的解读"),
+    ];
+    assert_eq!(
+        plan_windows_with_cues(600_000, &pre_clause),
+        [(0, 356_630), (356_630, 600_000)]
+    );
+
+    // A >=300ms pause right after a dangling conjunction ("虽然") must not override a clean
+    // zero-gap clause boundary ("接下来…").
+    let dangling_pause = [
+        segment(356_000, 359_000, "这一阶段的走势确实比较罕见。"),
+        segment(359_000, 360_000, "接下来我们再拆解下一组实验数据，虽然"),
+        segment(360_450, 364_000, "样本规模不大但趋势已经很明显"),
+    ];
+    assert_eq!(
+        plan_windows_with_cues(600_000, &dangling_pause),
+        [(0, 359_000), (359_000, 600_000)]
+    );
+
+    let long_gap = [
+        segment(357_000, 359_000, "其次是刘某被同伙给出卖了"),
+        segment(361_200, 364_000, "借钱给他的人全都指认"),
+    ];
+    assert_eq!(
+        plan_windows_with_cues(600_000, &long_gap),
+        [(0, 359_200), (359_200, 600_000)]
+    );
+
+    let prior = vec![TranscriptSection {
+        start_ms: 0,
+        heading: "第一阶段机制与背景梳理".into(),
+        paragraphs: vec![
+            "首段背景交代。".into(),
+            "末尾自然段用于跨窗衔接校对。".into(),
+        ],
+        keyframes: vec![],
+    }];
+    let ctx = build_prev_context(&prior);
+    assert!(ctx.contains("第一阶段机制与背景梳理"), "{ctx}");
+    assert!(ctx.contains("末尾自然段用于跨窗衔接校对。"), "{ctx}");
 }

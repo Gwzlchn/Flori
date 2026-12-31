@@ -88,6 +88,14 @@ const LIMIT_MARKERS: &[&str] = &[
     "resource exhausted",
     "quota exceeded",
     "out of quota",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+    "server overloaded",
+    "overloaded_error",
+    "temporarily unavailable",
+    "econnreset",
+    "etimedout",
 ];
 
 /// Environment handed to the AI CLI. The executor already whitelisted the step's environment,
@@ -186,7 +194,7 @@ async fn complete_media(
                 cmd.arg("--image").arg(&image.file);
             }
             cmd.args(["--model", model, "-c", "history.persistence=\"none\""])
-                .args(["-c", "web_search=\"disabled\"", "-C"])
+                .args(["--web-search", "disabled", "-C"])
                 .arg(&cwd)
                 .arg("--output-last-message")
                 .arg(&last_message)
@@ -371,7 +379,9 @@ fn agy_result(status: ExitStatus, stdout: &str, stderr: &str) -> Result<String, 
             if status.success() && st == "SUCCESS" && !response.trim().is_empty() {
                 return Ok(response);
             }
-            format!("status={st} error={err} response={response}")
+            // Exclude assistant response prose from error classification so quoted terms like
+            // "503 Service Unavailable" in model output never misclassify as transient retry.
+            format!("status={st} error={err}")
         }
         None => {
             let mut parts = vec![stderr.trim().to_owned()];

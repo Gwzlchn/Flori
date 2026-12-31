@@ -15,6 +15,7 @@ const emit = defineEmits<{ changed: [] }>();
 
 const batch = 20;
 const quickPick = 5;
+const feedLimit = ref<30 | 100>(30);
 const collection = computed(() => props.collections.find((item) => item.id === props.id));
 const domain = computed(() => props.domains.find((item) => item.id === collection.value?.domain_id));
 const feedUrl = ref(collection.value?.feed?.url ?? "");
@@ -154,7 +155,7 @@ async function refresh(quiet = false): Promise<void> {
   if (!quiet) startCooldown();
   start(!quiet);
   const { data, error, response } = await api.GET("/api/collections/{id}/feed", {
-    params: { path: { id: props.id }, query: { limit: 30 } },
+    params: { path: { id: props.id }, query: { limit: feedLimit.value } },
   }).finally(() => { busy.value = false; });
   if (!data) {
     if (quiet && response.status === 409) return;
@@ -243,10 +244,14 @@ async function submit(): Promise<void> {
     <section v-if="collection.feed" class="card stack">
       <header class="row">
         <h2 class="grow">{{ list?.title || "最近更新" }}</h2>
+        <select v-model.number="feedLimit" aria-label="拉取条数" :disabled="busy || cooling" @change="refresh()">
+          <option :value="30">最近 30 条</option>
+          <option :value="100">最近 100 条</option>
+        </select>
         <button type="button" class="btn" :disabled="busy || cooling" @click="refresh()">{{ busy && !list ? "获取中…" : "更新" }}</button>
       </header>
       <p v-if="status?.at === 'refresh'" class="error">{{ status.text }}</p>
-      <p v-if="!list" class="empty">点"更新"列出最近 30 条。</p>
+      <p v-if="!list" class="empty">点"更新"列出最近 {{ feedLimit }} 条。</p>
       <template v-else>
         <div class="row">
           <button type="button" class="btn" :disabled="!open.length" @click="picked = new Set(open.slice(0, quickPick).map(key))">选最近 {{ quickPick }} 条未投递</button>
